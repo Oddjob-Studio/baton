@@ -1,0 +1,170 @@
+#!/usr/bin/env node
+import { spawnSync } from "node:child_process";
+import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { createInterface } from "node:readline/promises";
+import { parseArgs } from "node:util";
+
+/**
+ * The baton command, for the machines you work on. It does two things: trade a
+ * pairing code for this machine's token, and tell Claude Code which project a
+ * folder belongs to. It uses nothing but Node, and never sends a folder's path.
+ */
+const USAGE = `usage:
+  baton setup <address> <code>   Connect this machine. Get the code from Settings on the website.
+  baton link [project]           Connect the folder you are in to a project, for Claude Code.
+  baton unlink                   Undo that.
+  baton status                   Show what this machine is connected to.
+
+If you keep several Claude accounts apart with CLAUDE_CONFIG_DIR, add
+--config-dir <folder> to link or unlink, once per account.`;
+
+const FILE = process.env.BATON_MACHINE_FILE ?? join(homedir(), ".baton", "machine.json");
+
+interface Saved {
+  server: string;
+  machine: string;
+  token: string;
+}
+
+class Problem extends Error {}
+
+function saved(): Saved {
+  try {
+    return JSON.parse(readFileSync(FILE, "utf8")) as Saved;
+  } catch {
+    throw new Problem("This machine is not set up yet. Add it under Settings on the website, then run baton setup.");
+  }
+}
+
+async function call(server: string, method: string, path: string, token?: string, body?: unknown): Promise<unknown> {
+  let res: Response;
+  try {
+    res = await fetch(`${server}/api${path}`, {
+      method,
+      headers: {
+        ...(body === undefined ? {} : { "content-type": "application/json" }),
+        ...(token ? { authorization: `Bearer ${token}` } : {}),
+      },
+      body: body === undefined ? undefined : JSON.stringify(body),
+      // A redirect could carry the code somewhere other than the address typed.
+      redirect: "error",
+      signal: AbortSignal.timeout(15_000),
+    });
+  } catch (err) {
+    const cause = (err as { cause?: Error }).cause?.message ?? (err as Error).message;
+    throw new Problem(`Could not reach ${server}: ${cause}`);
+  }
+  const data = (await res.json().catch(() => null)) as { error?: string } | null;
+  if (res.status === 401) throw new Problem(`${server} does not recognise this machine any more. Run baton setup again.`);
+  if (!res.ok || data === null) throw new Problem(data?.error ?? `${server} answered with HTTP ${res.status}`);
+  return data;
+}
+
+async function setup(address: string | undefined, code: string | undefined): Promise<void> {
+  if (!address || !code) throw new Problem(USAGE);
+  let url: URL;
+  try {
+    url = new URL(address);
+  } catch {
+    throw new Problem(`"${address}" is not an address. It should look like https://baton.example.com`);
+  }
+  if (url.protocol !== "https:" && !["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)) {
+    throw new Problem("Use the https:// address, so the token is not sent where others can read it.");
+  }
+  const got = (await call(url.origin, "POST", "/pair", undefined, { code, platform: process.platform })) as {
+    machine: string;
+    token: string;
+  };
+  mkdirSync(dirname(FILE), { recursive: true, mode: 0o700 });
+  writeFileSync(FILE, `${JSON.stringify({ server: url.origin, ...got }, null, 2)}\n`, { mode: 0o600 });
+  chmodSync(FILE, 0o600); // the mode above only applies to a new file
+  console.log(`Connected as ${got.machine}. Next, run baton link inside a project's folder.`);
+}
+
+function claude(args: string[], configDir: string | undefined): { ok: boolean; output: string } {
+  const res = spawnSync("claude", args, {
+    encoding: "utf8",
+    env: configDir ? { ...process.env, CLAUDE_CONFIG_DIR: configDir } : process.env,
+  });
+  if (res.error) {
+    throw new Problem(
+      "Could not run claude. Install Claude Code and check that `claude --version` works in this terminal." +
+        (process.platform === "win32" ? " On Windows, use the native installer rather than npm." : ""),
+    );
+  }
+  return { ok: res.status === 0, output: `${res.stdout}${res.stderr}`.trim() };
+}
+
+async function choose(projects: { id: string; name: string }[]): Promise<string> {
+  if (projects.length === 0) throw new Problem("There are no projects yet. Create one on the website first.");
+  if (!process.stdin.isTTY) throw new Problem("Say which project: baton link <project>");
+  projects.forEach((p, i) => console.log(`  ${i + 1}. ${p.name}`));
+  const rl = createInterface({ input: process.stdin, output: process.stdout });
+  const answer = (await rl.question("Which project is this folder? ")).trim();
+  rl.close();
+  return projects[Number(answer) - 1]?.id ?? answer;
+}
+
+async function link(wanted: string | undefined, configDirs: (string | undefined)[]): Promise<void> {
+  const { server, token } = saved();
+  const { projects } = (await call(server, "GET", "/projects", token)) as { projects: { id: string; name: string }[] };
+  const project = (await call(server, "POST", "/links", token, { project: wanted ?? (await choose(projects)) })) as {
+    id: string;
+    name: string;
+  };
+  for (const dir of configDirs) {
+    // Local scope: kept in your own Claude config for this folder only, so
+    // nothing lands in the repository for someone else to pull.
+    claude(["mcp", "remove", "--scope", "local", "baton"], dir);
+    const added = claude(
+      ["mcp", "add", "--scope", "local", "--transport", "http", "baton", `${server}/mcp`,
+        "--header", `Authorization: Bearer ${token}`, "--header", `X-Baton-Project: ${project.id}`],
+      dir,
+    );
+    if (!added.ok) throw new Problem(`Claude Code refused: ${added.output.replaceAll(token, "[token]")}`);
+  }
+  console.log(`This folder is now ${project.name}. Start a new Claude Code session here to use it.`);
+}
+
+async function unlink(configDirs: (string | undefined)[]): Promise<void> {
+  const { server, token } = saved();
+  let project: string | undefined;
+  for (const dir of configDirs) {
+    project ??= /x-baton-project:\s*(\S+)/i.exec(claude(["mcp", "get", "baton"], dir).output)?.[1];
+    claude(["mcp", "remove", "--scope", "local", "baton"], dir);
+  }
+  if (project) await call(server, "DELETE", `/links/${encodeURIComponent(project)}`, token);
+  console.log("This folder is no longer linked.");
+}
+
+async function status(): Promise<void> {
+  const { server, token } = saved();
+  const got = (await call(server, "GET", "/projects", token)) as {
+    machine: string;
+    projects: { name: string; linked: boolean }[];
+  };
+  const linked = got.projects.filter((p) => p.linked).map((p) => p.name);
+  console.log(`${got.machine}, connected to ${server}`);
+  console.log(linked.length ? `Linked projects: ${linked.join(", ")}` : "No folders linked yet.");
+}
+
+try {
+  const { positionals, values } = parseArgs({
+    allowPositionals: true,
+    options: { "config-dir": { type: "string", multiple: true }, help: { type: "boolean", short: "h" } },
+  });
+  const [command, ...rest] = positionals;
+  const dirs = values["config-dir"]?.map((d) => resolve(d)) ?? [undefined];
+  if (!command || values.help) console.log(USAGE);
+  else if (command === "setup") await setup(rest[0], rest[1]);
+  else if (command === "link") await link(rest[0], dirs);
+  else if (command === "unlink") await unlink(dirs);
+  else if (command === "status") await status();
+  else throw new Problem(USAGE);
+} catch (err) {
+  const expected = err instanceof Problem || (err as { code?: string }).code?.startsWith("ERR_PARSE_ARGS");
+  console.error(expected ? (err as Error).message : err);
+  process.exitCode = 1;
+}

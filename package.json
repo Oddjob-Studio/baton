@@ -1,38 +1,33 @@
 {
   "name": "baton",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
-  "description": "Central queue and control plane for AI coding agents running on remote dev machines",
+  "description": "A notebook of projects, tasks and notes, shared between you and Claude",
   "engines": {
     "node": ">=24"
   },
+  "bin": {
+    "baton": "src/machine/cli.ts"
+  },
   "scripts": {
-    "server": "node --no-warnings=ExperimentalWarning src/index.ts",
-    "runner": "node --no-warnings=ExperimentalWarning src/runner/index.ts",
-    "enroll": "node --no-warnings=ExperimentalWarning src/enroll.ts",
-    "floor": "node --no-warnings=ExperimentalWarning src/enroll.ts --floor-only",
-    "cli": "node --no-warnings=ExperimentalWarning src/cli.ts",
-    "backup": "node --no-warnings=ExperimentalWarning scripts/backup.ts",
+    "server": "node src/index.ts",
+    "dev": "mkdir -p data/emulator && firebase emulators:exec --only firestore --project demo-baton --import data/emulator --export-on-exit data/emulator \"npm run server\"",
     "typecheck": "tsc --noEmit",
-    "test": "npm run typecheck && npm run test:smoke && npm run test:api && npm run test:page && npm run test:wizard && npm run test:enroll && npm run test:runner && npm run test:oauth",
-    "test:smoke": "node --no-warnings=ExperimentalWarning test/smoke.ts",
-    "test:api": "node --no-warnings=ExperimentalWarning test/api.ts",
-    "test:runner": "node --no-warnings=ExperimentalWarning test/runner.ts",
-    "test:oauth": "node --no-warnings=ExperimentalWarning test/oauth.ts",
-    "test:page": "node --no-warnings=ExperimentalWarning test/page.ts",
-    "test:enroll": "node --no-warnings=ExperimentalWarning test/enroll.ts",
-    "test:wizard": "node --no-warnings=ExperimentalWarning test/wizard.ts"
+    "test": "npm run typecheck && firebase emulators:exec --only firestore --project demo-baton \"node --test 'test/*.test.ts'\""
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.32.2",
+    "@google-cloud/firestore": "^9.4.1",
+    "@modelcontextprotocol/sdk": "^1.32.3",
     "express": "^5.3.0",
-    "express-rate-limit": "^8.7.1",
+    "express-rate-limit": "^8.7.6",
+    "markdown-it": "^15.3.0",
     "zod": "^4.6.7"
   },
   "devDependencies": {
     "@types/express": "^5.0.6",
-    "@types/node": "^24.0.0",
-    "typescript": "^5.7.0"
+    "@types/markdown-it": "^14.2.0",
+    "@types/node": "^24.19.5",
+    "typescript": "^5.9.3"
   }
 }

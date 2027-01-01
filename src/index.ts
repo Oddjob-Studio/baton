@@ -1,48 +1,33 @@
 import { config } from "./config.ts";
-import { openDb } from "./db/index.ts";
-import { Store } from "./core/store.ts";
-import { attachNotifications } from "./core/notify.ts";
-import { buildServer, LOOPBACK } from "./server.ts";
+import { openDb } from "./db.ts";
+import { buildApp } from "./server.ts";
 
-const STALE_CLAIM_MS = 120_000;
-
-const db = openDb();
-const store = new Store(db);
-attachNotifications(store);
-
-const server = buildServer(store, db);
-
-const reaper = setInterval(() => {
-  try {
-    const requeued = store.requeueStaleClaims(STALE_CLAIM_MS);
-    if (requeued.length) console.log(`[reaper] requeued ${requeued.length} unstarted claim(s)`);
-  } catch (err) {
-    console.error("[reaper] failed:", err);
-  }
-}, 30_000);
-reaper.unref();
-
-server.listen(config.httpPort, config.httpHost, () => {
-  console.log(`baton listening on ${config.httpHost}:${config.httpPort}`);
-  console.log(`  db:       ${config.dbPath}`);
-  console.log(`  runners:  /v1/work  (worker bearer token)`);
-  console.log(`  mcp:      /mcp      (${config.adminToken ? "admin token set" : "NO ADMIN TOKEN"})`);
-  console.log(`  notify:   ${config.ntfyTopic ? `ntfy ${config.ntfyTopic}` : "console only"}`);
-  if (!config.adminToken && !LOOPBACK.has(config.httpHost)) {
-    console.warn("  WARNING: /mcp is refusing requests until BATON_ADMIN_TOKEN is set.");
-  }
-});
-
-function shutdown(signal: string): void {
-  console.log(`\n${signal} - shutting down`);
-  clearInterval(reaper);
-  server.close(() => {
-    db.close();
-    process.exit(0);
-  });
-  // Long-polls can be holding connections; do not wait on them forever.
-  setTimeout(() => process.exit(0), 3000).unref();
+// A placeholder address would never match the one in your browser.
+if (new URL(config.publicUrl).hostname.endsWith("example.com")) {
+  console.error("Set BATON_PUBLIC_URL to the address you will really use.");
+  process.exit(1);
 }
 
-process.on("SIGINT", () => shutdown("SIGINT"));
-process.on("SIGTERM", () => shutdown("SIGTERM"));
+if (new URL(config.authUrl).hostname.endsWith(".invalid")) {
+  console.error("Set BATON_AUTH_URL to the address of your sign-in app.");
+  process.exit(1);
+}
+
+const db = openDb();
+const { app } = buildApp(db, config.publicUrl, config.authUrl);
+
+const server = app.listen(config.port, config.host, (err?: Error) => {
+  if (err) {
+    console.error(`cannot listen on ${config.host}:${config.port}: ${err.message}`);
+    process.exit(1);
+  }
+  console.log(`baton is at ${config.publicUrl} (listening on ${config.host}:${config.port})`);
+});
+
+function shutdown(): void {
+  server.close(() => void db.terminate().finally(() => process.exit(0)));
+  server.closeIdleConnections();
+  setTimeout(() => process.exit(0), 5000).unref();
+}
+process.on("SIGINT", shutdown);
+process.on("SIGTERM", shutdown);

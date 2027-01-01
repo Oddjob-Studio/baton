@@ -1,0 +1,28 @@
+# How Firebase App Hosting runs Baton. Nothing in here is secret.
+runConfig:
+  # Stops when nobody is using it, and never grows past one. That caps the cost,
+  # and the limits on setup-code attempts are counted in that one server's memory.
+  minInstances: 0
+  maxInstances: 1
+  cpu: 1
+  memoryMiB: 512
+
+env:
+  # The address you will really use. The sign-in app has to list the same one.
+  - variable: BATON_PUBLIC_URL
+    value: https://baton.oddjob.studio
+  # Doorman, the sign-in app. It has to be running before this is deployed.
+  - variable: BATON_AUTH_URL
+    value: https://doorman.oddjob.studio
+  - variable: BATON_HOST
+    value: 0.0.0.0
+    availability: [RUNTIME]
+  # Decides when a due date becomes overdue.
+  - variable: TZ
+    value: America/Detroit
+    availability: [RUNTIME]
+
+scripts:
+  # There is nothing to build. This stops a broken version from going live.
+  buildCommand: npm run typecheck
+  runCommand: node src/index.ts

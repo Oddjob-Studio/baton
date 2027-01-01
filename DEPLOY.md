@@ -1,197 +1,118 @@
-# Deploying baton
+# Putting it on Firebase
 
-The server is one small always-on process with a SQLite file. Two containers:
-the app, and Caddy in front for TLS. The app's port is never published to the
-host, so the only way in is over HTTPS.
+Baton runs on Firebase App Hosting and keeps everything in Firestore. There is
+no server to look after, and it stops when nobody is using it.
 
-## Before you start
-
-- A small Linux server with a public IP that you can SSH into. Any VPS will do.
-- A domain you can add a subdomain to.
-
-The repository is public at `github.com/lucasausbury/baton`, so the server
-clones it with no credentials and updates are a `git pull`. It holds no
-secrets: `.env` and `runner.config.json` are gitignored, and GitHub's secret
-scanning with push protection is on, so a credential that slips into a commit
-is blocked at push rather than discovered by a bot.
-
-## 1. Provision the server
-
-One vCPU and 1GB of RAM is plenty -- the smallest instance most providers sell
-is already more than this needs. The box only ever runs the control plane: it
-holds the queue, relays approvals and stores a SQLite file. The agents run on
-your own machines, so it needs no CPU to speak of and a few GB of disk.
-
-The commands below assume Ubuntu 24.04. Any distribution with Docker works,
-with the obvious substitutions. Arm instances are usually cheaper and every
-image used here is multi-arch, so take one if your provider offers it. Add your
-SSH key when you create the instance.
-
-Build the image **on the server** rather than pushing one from your laptop —
-then the architecture matches whatever you provisioned and you never think about
-it again.
-
-## 2. Point DNS at it
-
-An `A` record for `baton.yourdomain.com` to the server's IPv4, and an `AAAA` to
-its IPv6 if you want it. Wait for it to resolve before step 5, because Caddy
-gets its certificate by being reachable on that name.
+You need Node 24, Java 21 or later (only for the tests), and the Google Cloud
+CLI. Replace `PROJECT` with your project's id throughout.
 
 ```bash
-dig +short baton.yourdomain.com
+npm install -g firebase-tools@latest
+firebase login
+gcloud auth application-default login
 ```
 
-## 3. Lock it down
+## 1. Create the project
+
+In the [Firebase console](https://console.firebase.google.com), add a project
+just for this, then upgrade it to the **Blaze** plan. App Hosting requires it.
+Set a budget alert of a few dollars while you are there. It emails you; it does
+not stop the spending.
+
+## 2. Create the database
 
 ```bash
-ssh root@<ip>
-adduser --gecos "" deploy && usermod -aG sudo deploy
-rsync --archive --chown=deploy:deploy ~/.ssh /home/deploy
-ufw default deny incoming && ufw default allow outgoing
-ufw allow 22/tcp && ufw allow 80/tcp && ufw allow 443/tcp
-ufw enable
+gcloud firestore databases create --project PROJECT --location us-central1
+firebase deploy --project PROJECT --only firestore
 ```
 
-`deploy` is just a name -- use whatever you like, and substitute it in the
-commands from here on.
+The second command sends the access rules, which shut out everyone but the
+server, and the indexes that history needs. The location cannot be changed later.
 
-Then disable password SSH in `/etc/ssh/sshd_config` (`PasswordAuthentication no`,
-`PermitRootLogin no`) and `systemctl restart ssh`. Reconnect as `deploy` before
-closing the root session.
-
-Most providers also offer a firewall outside the machine itself -- a project or
-cloud firewall, a security group. Setting that to the same three ports is a
-worthwhile second layer, since it survives anything that goes wrong inside the
-box.
-
-## 4. Install Docker
+Keep a week of daily backups:
 
 ```bash
-curl -fsSL https://get.docker.com | sh    # Docker's own install script
-sudo usermod -aG docker deploy
-exit                                       # log back in for the group to apply
+gcloud firestore backups schedules create --project PROJECT --database '(default)' --recurrence daily --retention 7d
 ```
+
+## 3. Create the backend
+
+```bash
+firebase apphosting:backends:create --project PROJECT --backend baton --primary-region us-central1 --runtime nodejs24
+```
+
+Say no to connecting GitHub if it asks. Then let it use the database:
+
+```bash
+gcloud projects add-iam-policy-binding PROJECT --member serviceAccount:firebase-app-hosting-compute@PROJECT.iam.gserviceaccount.com --role roles/datastore.user --condition None
+```
+
+## 4. Settle on an address
+
+The sign-in app, Claude and your machines are all told this address, so changing
+it later means visiting each.
+
+- **Your own domain:** in the console, App Hosting → baton → Settings → Add
+  custom domain, and add the DNS records it shows. The certificate can take a
+  few hours.
+- **The free one:** `https://baton--PROJECT.us-central1.hosted.app`.
+
+Put it in `apphosting.yaml` as `BATON_PUBLIC_URL`, and the sign-in app's address
+as `BATON_AUTH_URL`, both with `https://` and no slash at the end. The sign-in
+app has to be running first, with Baton's address in its `src/tools.ts`.
 
 ## 5. Deploy
 
 ```bash
-sudo mkdir -p /opt/baton && sudo chown deploy:deploy /opt/baton
-git clone https://github.com/lucasausbury/baton.git /opt/baton && cd /opt/baton
-
-cp .env.example .env
-chmod 600 .env
-openssl rand -hex 32    # BATON_ADMIN_TOKEN
-openssl rand -hex 16    # BATON_NTFY_TOPIC -- see the note in .env.example
-$EDITOR .env            # fill in BATON_DOMAIN, the two secrets, BATON_PUBLIC_URL
-
-docker compose up -d --build
-docker compose logs -f   # watch Caddy get its certificate
+firebase deploy --project PROJECT --only apphosting:baton
 ```
 
-Check it:
+`/health` on your address should answer `{"ok":true}`. Updating later is this
+same command. Visitors can keep getting the old version for a few minutes after
+it says it is done.
 
-```bash
-curl https://baton.yourdomain.com/healthz        # {"ok":true,"workers":0}
-curl -o /dev/null -w '%{http_code}\n' https://baton.yourdomain.com/v1/work   # 401
-```
+## 6. Sign in
 
-A 401 on `/v1/work` is correct — that endpoint needs a worker token.
+Open Baton's address. It sends you to the sign-in app, which is where passkeys
+are made; see that app's DEPLOY.md if you have none yet.
 
-## 6. Connect Claude to it
+## 7. Connect Claude
 
-**From Claude Code, this works today:**
+See "Connecting Claude" in the [README](README.md).
 
-```bash
-claude mcp add --transport http baton https://baton.yourdomain.com/mcp \
-  --header "Authorization: Bearer <BATON_ADMIN_TOKEN>"
-```
+## What it costs
 
-**From the Claude mobile and desktop apps,** add it as a custom connector:
-Settings → Connectors → Add custom connector, with the URL
-`https://baton.yourdomain.com/mcp`. Claude discovers that the server wants OAuth,
-sends you to a consent screen, and you enter `BATON_LOGIN_PASSWORD`. After that it
-stays connected and refreshes its own token.
+Most pages read a handful of documents. Starting up after a quiet spell reads
+the whole notebook once, so a notebook of 1,000 tasks and notes costs about
+1,000 reads each time. Firestore gives 50,000 reads a day free, so expect
+nothing or close to it.
 
-The server is its own OAuth authorization server, which it has to be: a custom
-connector authenticates with OAuth, a static credential in a request header, or
-nothing. The static-header option is beta for a limited set of organizations —
-if yours doesn't have it, the **Request headers** field isn't shown at all — and
-the MCP authorization spec prohibits putting the token in the URL. With one user,
-"signing in" is proving you know one password.
+## Changing the address later
 
-Both routes stay open. The admin token keeps working for Claude Code, so you
-aren't forced through OAuth on a machine where a header is simpler.
+Connect the new domain, and change the address in `BATON_PUBLIC_URL` and in the
+sign-in app's `src/tools.ts`. Deploy both. Then reconnect Claude, and on each machine run `baton setup` and `baton link`
+again with the new address. Your projects, tasks and notes are unaffected.
 
-> [!NOTE]
->
-> The consent screen is the only thing standing between a stranger with your URL
-> and every machine you've registered. Failed attempts are rate limited to 10 per
-> 15 minutes per address, but pick a password worth that trust.
+## Getting rid of the old server
 
-## 7. Register your machines
+Nothing is carried over from it. Once this one works:
 
-On each worker machine, not on the server:
+1. Stop the old runner on every machine.
+2. In the Claude apps, remove the old Baton connector.
+3. Delete the old server at its host, along with any snapshots, backups and
+   reserved addresses, which are billed separately. Remove its DNS record.
+4. If you installed the old `managed-settings.json` on a machine, decide whether
+   you still want it. It applies to every Claude Code session there.
 
-```bash
-npm run enroll -- --server https://baton.yourdomain.com
-```
-
-It asks for the login password, works out what the machine has, asks the most
-each project may ever do, and writes `~/.baton/runner.config.json` itself. The
-worker token never passes through you.
-
-The server is told the project and account **names** and the posture you asked
-for. The command, the environment, the checkout's path and the credentials stay
-on the machine — see "What the server knows, and what it cannot" in the README
-for why that split matters.
-
-The wizard finishes by staging a `managed-settings.json` and printing the one
-elevated command to install it. Run that command: it is the floor no session on
-the machine can get under, and it is the only guard that still holds if baton
-itself is wrong. `npm run floor` regenerates it on its own.
-
-There is still `cli.ts worker add` on the server if you want to register a
-machine without touching it, but you then have to carry the token across
-yourself — it is printed once and is not recoverable — and the machine still
-needs its own config before it can run anything.
-
-## 8. Backups
-
-The whole system's state is one SQLite file, so a nightly online backup is the
-whole backup. `crontab -e`:
-
-```cron
-0 3 * * * cd /opt/baton && docker compose exec -T baton node --no-warnings=ExperimentalWarning scripts/backup.ts >> /var/log/baton-backup.log 2>&1
-```
-
-That keeps the last 7 in `/data/backups` inside the volume, which protects you
-from a bad migration or a careless delete but **not** from losing the server.
-For that, pull them off the box:
-
-```cron
-30 3 * * * rsync -az -e ssh deploy@<ip>:/var/lib/docker/volumes/baton_baton-data/_data/backups/ ~/backups/baton/
-```
-
-Or turn on your provider's own snapshots or backups for the whole server, which
-is the lazy and probably correct answer.
-
-## 9. Updating
-
-```bash
-cd /opt/baton && git pull && docker compose up -d --build
-```
-
-The database is on a named volume, so rebuilding the image never touches it.
-
-## If something is wrong
+## When something is wrong
 
 | Symptom | Likely cause |
 | - | - |
-| Caddy won't get a certificate | DNS not resolving yet, or 80/443 blocked |
-| `/healthz` works, `/mcp` returns 503 | `BATON_ADMIN_TOKEN` is empty in `.env` |
-| `/mcp` returns 401 | Token mismatch between `.env` and your client |
-| Runners connect then stall | Check `docker compose logs baton` for the reaper requeueing claims |
-| Notifications silent | `BATON_NTFY_TOPIC` unset — the server logs them instead |
-
-`docker compose logs -f baton` and `docker compose logs -f caddy` are the two
-places to look.
+| It will not start | Read the log: console → App Hosting → baton → Logs |
+| `PERMISSION_DENIED` in the log | The role in step 3 is missing |
+| `FAILED_PRECONDITION` mentioning an index | Repeat the deploy in step 2, then wait a few minutes |
+| "That request did not come from ..." | `BATON_PUBLIC_URL` is not the address in your browser |
+| "The sign-in app is not answering" | It is down, or `BATON_AUTH_URL` is wrong |
+| The sign-in app shows an error instead of sending you back | Its `src/tools.ts` does not list `BATON_PUBLIC_URL` exactly |
+| `baton` says the machine is not recognised | It was removed in Settings; add it again and run `baton setup` |
+| Lost a device with a passkey | See "Lost a device" in the sign-in app's DEPLOY.md |

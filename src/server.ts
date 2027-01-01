@@ -1,192 +1,149 @@
-import { createServer, type IncomingMessage, type Server } from "node:http";
-import { timingSafeEqual } from "node:crypto";
-import { config } from "./config.ts";
-import type { Db } from "./db/index.ts";
-import type { Store } from "./core/store.ts";
-import { createRunnerHandler, readJson, send } from "./http/server.ts";
-import { createMcpHandler } from "./mcp/server.ts";
-import { createOAuthApp, type OAuthApp } from "./mcp/oauth.ts";
-import { createSessionPage, type SessionPage } from "./http/page.ts";
-import { createEnrollApp, type EnrollApp } from "./http/enroll.ts";
+import type { Firestore } from "@google-cloud/firestore";
+import express, { type Express, type NextFunction, type Request, type Response } from "express";
+import { rateLimit } from "express-rate-limit";
+import { deleteAll, Store } from "./core/store.ts";
+import { NotFound, RuleError, type Machine } from "./core/types.ts";
+import { createMcpHandler, linkedProject, type Caller } from "./mcp/server.ts";
+import { createSignIn } from "./signin.ts";
+import { webRouter } from "./web/app.ts";
 
-export const LOOPBACK = new Set(["127.0.0.1", "::1", "localhost"]);
-
-const MCP_PATH = "/mcp";
-
-function tokenMatches(given: string, expected: string): boolean {
-  const a = Buffer.from(given, "utf8");
-  const b = Buffer.from(expected, "utf8");
-  return a.length === b.length && timingSafeEqual(a, b);
-}
-
-const bearer = (req: IncomingMessage): string => {
-  const auth = req.headers.authorization ?? "";
-  return auth.startsWith("Bearer ") ? auth.slice(7) : "";
-};
-
-export interface BuildOptions {
-  adminToken?: string;
-  host?: string;
-  publicUrl?: string;
-  loginPassword?: string;
-}
+const bearer = (req: Request): string =>
+  /^Bearer (\S+)$/i.exec(req.headers.authorization ?? "")?.[1] ?? "";
 
 /**
- * One process serves both audiences: MCP at /mcp for the Claude apps, and a
- * plain REST surface for the runners. Same database, same state machine, so the
- * two can never disagree about what a session is doing.
- *
- * When a public URL and a password are configured, it is also its own OAuth
- * authorization server, because that is the only way the Claude mobile app can
- * authenticate to a custom connector: the static-header alternative is in beta
- * for a limited set of organizations, and the MCP authorization spec forbids
- * putting the token in the URL.
+ * One process, three doors onto the same store: /mcp for Claude, /api for the
+ * baton command on your machines, and everything else for you in a browser.
+ * The website and the Claude apps are let in by the sign-in app, and machines by
+ * their own token. No credential opens more than one: nothing Claude or a
+ * machine holds can sign in to the website.
  */
-export function buildServer(store: Store, db: Db, opts: BuildOptions = {}): Server {
-  const adminToken = opts.adminToken ?? config.adminToken;
-  const host = opts.host ?? config.httpHost;
-  const publicUrl = opts.publicUrl ?? config.publicUrl;
-  const loginPassword = opts.loginPassword ?? config.loginPassword;
+export function buildApp(
+  db: Firestore,
+  publicUrl: string,
+  authUrl: string,
+): { app: Express; store: Store; sweep: () => Promise<void> } {
+  const store = new Store(db);
+  const signin = createSignIn({ authUrl, id: "baton", name: "Baton", url: publicUrl });
+  const mcp = createMcpHandler(store, publicUrl);
 
-  const runner = createRunnerHandler(store);
-  const mcp = createMcpHandler(store);
+  const app = express();
+  app.disable("x-powered-by");
+  // The rate limiters key on the caller's address. App Hosting passes on
+  // "<whatever the caller claimed>, <caller>, <load balancer>, <front end>", and
+  // the last changes with every request, so the caller is the third from the end.
+  app.set("trust proxy", 3);
 
-  const page: SessionPage | undefined = loginPassword
-    ? createSessionPage({ store, password: loginPassword })
-    : undefined;
-  const enroll: EnrollApp | undefined = loginPassword
-    ? createEnrollApp({ store, password: loginPassword })
-    : undefined;
+  // Not /healthz: Google's front end keeps that path for itself.
+  app.get("/health", (_req, res) => void res.json({ ok: true }));
 
-  let oauth: OAuthApp | undefined;
-  let resourceMetadataUrl = "";
-  if (publicUrl && loginPassword) {
-    oauth = createOAuthApp({ db, password: loginPassword, publicUrl, mcpPath: MCP_PATH });
-    resourceMetadataUrl = new URL(
-      `/.well-known/oauth-protected-resource${MCP_PATH}`,
-      publicUrl,
-    ).href;
-    const sweeper = setInterval(() => {
-      try {
-        oauth?.provider.sweep();
-      } catch (err) {
-        console.error("[oauth] sweep failed:", err);
-      }
-    }, 10 * 60 * 1000);
-    sweeper.unref();
-  }
-
-  /**
-   * Decides whether a request may reach the MCP handler. The admin token is
-   * kept alongside OAuth because Claude Code can send a static header today,
-   * and there is no reason to break that in order to support the phone.
-   */
-  async function mcpAllowed(
-    req: IncomingMessage,
-  ): Promise<{ ok: true } | { ok: false; status: number; error: string; challenge: boolean }> {
-    const token = bearer(req);
-
-    if (adminToken && token && tokenMatches(token, adminToken)) return { ok: true };
-
-    if (oauth && token) {
-      try {
-        await oauth.provider.verifyAccessToken(token);
-        return { ok: true };
-      } catch {
-        // Fall through: an expired or unknown token gets the same challenge as
-        // no token at all, so Claude knows to refresh or sign in again.
-      }
+  /** Everything checks expiry for itself; this only clears out what has run out. */
+  const sweep = async (): Promise<void> => {
+    const now = new Date().toISOString();
+    await deleteAll(db, db.collection("pairing").where("expiresAt", "<", now));
+    await store.emptyOldTrash();
+  };
+  // No timer, since the server is stopped whenever nobody is using it.
+  let swept = 0;
+  app.use((_req, _res, next) => {
+    if (Date.now() - swept > 6 * 60 * 60 * 1000) {
+      swept = Date.now();
+      sweep().catch((err) => console.error("[sweep]", err));
     }
-
-    if (!adminToken && !oauth && !LOOPBACK.has(host)) {
-      return {
-        ok: false,
-        status: 503,
-        error: "set BATON_ADMIN_TOKEN, or BATON_PUBLIC_URL with a password, before exposing /mcp",
-        challenge: false,
-      };
-    }
-
-    if (!adminToken && !oauth) return { ok: true }; // loopback, no auth configured
-
-    return {
-      ok: false,
-      status: 401,
-      error: oauth ? "sign in to continue" : "invalid admin token",
-      challenge: oauth !== undefined,
-    };
-  }
-
-  const server = createServer((req, res) => {
-    const url = new URL(req.url ?? "/", "http://localhost");
-    const path = url.pathname.replace(/\/+$/, "") || "/";
-
-    // OAuth discovery, registration, authorize, token and the consent form.
-    // Express owns these; everything else stays on the plain handler.
-    if (oauth && oauth.owns(path)) {
-      oauth.app(req, res);
-      return;
-    }
-
-    // Enrollment authenticates with the login password, not a worker token,
-    // so it has to be handled before the runner handler demands one.
-    if (path === "/v1/enroll") {
-      if (!enroll) {
-        send(res, 503, {
-          error: "set BATON_LOGIN_PASSWORD to enable machine enrollment",
-        });
-        return;
-      }
-      enroll.app(req, res);
-      return;
-    }
-
-    // The read-only session page, which is where a push notification points.
-    if (path === "/s" || path.startsWith("/s/")) {
-      if (!page) {
-        send(res, 503, {
-          error: "set BATON_LOGIN_PASSWORD to enable the session page",
-        });
-        return;
-      }
-      page.app(req, res);
-      return;
-    }
-
-    if (path !== MCP_PATH) {
-      runner(req, res);
-      return;
-    }
-
-    void (async () => {
-      try {
-        const verdict = await mcpAllowed(req);
-        if (!verdict.ok) {
-          if (verdict.challenge) {
-            // Claude only starts the OAuth flow from a 401 carrying this
-            // pointer, and ignores the header on any other status.
-            res.setHeader(
-              "www-authenticate",
-              `Bearer resource_metadata="${resourceMetadataUrl}"`,
-            );
-          } else if (verdict.status === 401) {
-            res.setHeader("www-authenticate", "Bearer");
-          }
-          send(res, verdict.status, { error: verdict.error });
-          return;
-        }
-        const body = req.method === "POST" ? await readJson(req) : undefined;
-        await mcp(req, res, body);
-      } catch (err) {
-        console.error("[mcp] dispatch failed:", err);
-        if (!res.headersSent) send(res, 500, { error: "internal error" });
-      }
-    })();
+    next();
   });
 
-  // Long-polling runners hold a request open, so never time them out.
-  server.requestTimeout = 0;
-  server.headersTimeout = 60_000;
-  server.keepAliveTimeout = 72_000;
-  return server;
+  // --------------------------------------------------------------------- mcp
+
+  async function identify(req: Request): Promise<Caller | null> {
+    const token = bearer(req);
+    if (!token) return null;
+    const projectId = linkedProject(await store.view(), req.headers["x-baton-project"]);
+    const machine = await store.authMachine(token);
+    if (machine) {
+      return { actor: { kind: "claude", label: machine.name }, machineId: machine.id, projectId };
+    }
+    const app = await signin.claude(token);
+    return app && { actor: { kind: "claude", label: app.client }, machineId: null, projectId };
+  }
+
+  app.all("/mcp", async (req, res, next) => {
+    // A GET would hold a connection open for messages we never send, and an
+    // open connection is what Google bills for.
+    if (req.method !== "POST") return void res.status(405).set("allow", "POST").json({ error: "POST only" });
+    const caller = await identify(req);
+    if (!caller) return signin.refuse(res);
+    // Parsed only once we know who it is, so strangers cannot make us read megabytes.
+    express.json({ limit: "4mb" })(req, res, (err?: unknown) => {
+      if (err) return next(err);
+      mcp(req, res, caller).catch(next);
+    });
+  });
+
+  // ------------------------------------------------- the baton command's API
+
+  const api = express.Router();
+  api.use(express.json({ limit: "16kb" }));
+  api.post(
+    "/pair",
+    rateLimit({
+      windowMs: 15 * 60 * 1000,
+      limit: 20,
+      standardHeaders: true,
+      legacyHeaders: false,
+      message: { error: "Too many attempts. Wait a few minutes and try again." },
+    }),
+    async (req, res) => {
+      const { code, platform } = (req.body ?? {}) as Record<string, unknown>;
+      const { machine, token } = await store.redeemPairingCode(
+        String(code ?? ""), typeof platform === "string" ? platform : null,
+      );
+      res.json({ machine: machine.name, token });
+    },
+  );
+  const machineOf = async (req: Request): Promise<Machine> => {
+    const machine = await store.authMachine(bearer(req));
+    if (!machine) throw new Unauthorized();
+    return machine;
+  };
+  api.get("/projects", async (req, res) => {
+    const { id, name } = await machineOf(req);
+    const book = await store.view();
+    const linked = (p: string): boolean => book.machinesFor(p).some((m) => m.id === id);
+    res.json({
+      machine: name,
+      projects: book.projects().map((p) => ({ id: p.id, name: p.name, linked: linked(p.id) })),
+    });
+  });
+  api.post("/links", async (req, res) => {
+    const machine = await machineOf(req);
+    const wanted = String((req.body as Record<string, unknown> | undefined)?.project ?? "");
+    res.json(await store.change((book) => {
+      const project = book.project(wanted);
+      if (project.archivedAt) throw new RuleError(`${project.name} is archived`);
+      book.linkMachine(project.id, machine.id);
+      return { id: project.id, name: project.name };
+    }));
+  });
+  api.delete("/links/:project", async (req, res) => {
+    const machine = await machineOf(req);
+    await store.change((book) => book.unlinkMachine(book.project(req.params.project).id, machine.id));
+    res.json({ ok: true });
+  });
+  api.use((_req, res) => void res.status(404).json({ error: "no such route" }));
+  api.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+    if (err instanceof Unauthorized) return void res.status(401).json({ error: "this machine is not set up" });
+    if (err instanceof NotFound) return void res.status(404).json({ error: err.message });
+    if (err instanceof RuleError) return void res.status(400).json({ error: err.message });
+    const status = (err as { status?: number } | null)?.status;
+    if (status && status < 500) return void res.status(status).json({ error: "bad request" });
+    console.error("[api]", err);
+    res.status(500).json({ error: "internal error" });
+  });
+  app.use("/api", api);
+
+  app.use(webRouter({ store, signin, publicUrl, authUrl }));
+
+  return { app, store, sweep };
 }
+
+class Unauthorized extends Error {}

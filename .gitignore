@@ -4,9 +4,8 @@ node_modules/
 *.db-shm
 data/
 
-# Secrets. runner.config.json holds a worker token and, for an API-key
-# profile, the key itself -- and the README tells you to create it right here
-# in the checkout, so one `git add -A` would otherwise commit it.
+# Secrets. The runner.* files belong to the old baton, and may still be lying
+# around in a checkout with a token or an API key inside.
 .env
 .env.*
 !.env.example
@@ -14,7 +13,8 @@ runner.config.json
 *.pem
 *.key
 
-# The enrolment wizard's working file. Holds no password or token, but it
-# describes a machine's layout and has no business in a public repo.
 runner.config.draft.json
 managed-settings.json
+
+# The Firestore emulator.
+*-debug.log

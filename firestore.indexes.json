@@ -1,0 +1,17 @@
+{
+  "indexes": [
+    { "collectionGroup": "events", "queryScope": "COLLECTION", "fields": [
+      { "fieldPath": "projectId", "order": "ASCENDING" }, { "fieldPath": "id", "order": "DESCENDING" } ] },
+    { "collectionGroup": "events", "queryScope": "COLLECTION", "fields": [
+      { "fieldPath": "taskId", "order": "ASCENDING" }, { "fieldPath": "id", "order": "DESCENDING" } ] },
+    { "collectionGroup": "events", "queryScope": "COLLECTION", "fields": [
+      { "fieldPath": "noteId", "order": "ASCENDING" }, { "fieldPath": "id", "order": "DESCENDING" } ] }
+  ],
+  "fieldOverrides": [
+    { "collectionGroup": "projects", "fieldPath": "description", "indexes": [] },
+    { "collectionGroup": "tasks", "fieldPath": "body", "indexes": [] },
+    { "collectionGroup": "tasks", "fieldPath": "question", "indexes": [] },
+    { "collectionGroup": "notes", "fieldPath": "body", "indexes": [] },
+    { "collectionGroup": "events", "fieldPath": "changes", "indexes": [] }
+  ]
+}
