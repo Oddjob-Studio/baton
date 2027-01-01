@@ -3,6 +3,7 @@ import express, { type Express, type NextFunction, type Request, type Response }
 import { rateLimit } from "express-rate-limit";
 import { deleteAll, Store } from "./core/store.ts";
 import { NotFound, RuleError, type Machine } from "./core/types.ts";
+import { batonPackage } from "./machine/package.ts";
 import { createMcpHandler, linkedProject, type Caller } from "./mcp/server.ts";
 import { createSignIn } from "./signin.ts";
 import { webRouter } from "./web/app.ts";
@@ -140,6 +141,10 @@ export function buildApp(
     res.status(500).json({ error: "internal error" });
   });
   app.use("/api", api);
+
+  // Open to anyone, like the rest of the source: it holds no secrets, and npm
+  // has no way to sign in. no-cache, so installing again always gets this version.
+  app.get("/baton.tgz", (_req, res) => void res.set("cache-control", "no-cache").type("application/gzip").send(batonPackage()));
 
   app.use(webRouter({ store, signin, publicUrl, authUrl }));
 

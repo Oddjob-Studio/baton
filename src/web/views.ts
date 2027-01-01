@@ -469,9 +469,13 @@ export function settingsPage(data: {
 <h1>Settings</h1>
 
 <section><h2>Machines</h2>
-  ${pairing ? html`<div class="callout"><p>On <b>${pairing.name}</b>, run this within 15 minutes:</p>
+  ${pairing ? html`<div class="callout"><p>In a terminal on <b>${pairing.name}</b>, install the <code>baton</code> command, unless it is there already:</p>
+    <pre>npm install -g ${data.base}/baton.tgz</pre>
+    <p>Then run this within 15 minutes:</p>
     <pre>baton setup ${data.base} ${pairing.code.slice(0, 5)}-${pairing.code.slice(5)}</pre>
-    <p class="muted">The code works once and is not shown again.</p></div>` : null}
+    <p class="muted">The code works once and is not shown again.</p>
+    <p>Then, inside each project's folder:</p>
+    <pre>baton link</pre></div>` : null}
   <ul class="rows">${data.machines.map((m) => item(m.name,
     [m.platform, m.lastSeenAt ? html`seen ${time(m.lastSeenAt)}` : "not seen yet"], remove("/settings/machines/remove", m.id)))}</ul>
   <form method="post" action="/settings/machines" class="inline">

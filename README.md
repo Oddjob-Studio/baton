@@ -73,22 +73,65 @@ its README says how.
 `https://your-baton/mcp`. Claude opens the sign-in app in a browser, you sign in
 with your passkey and allow it.
 
-**Claude Code on a machine.** In a checkout of this repository, once per machine:
+**Claude Code on a machine.** See below.
+
+## Setting up a machine
+
+Works on macOS, Windows and Linux. The machine needs
+[Node](https://nodejs.org) 20 or later, which brings `npm` with it, and
+[Claude Code](https://code.claude.com/docs/en/setup). You do not need a copy of
+this repository.
+
+**1. Install the command.** Your own Baton serves it:
 
 ```bash
-npm link
+npm install -g https://your-baton/baton.tgz
 ```
 
-On the website, Settings → Add machine gives you a `baton setup` command to run
-there. Then, inside each project's folder:
+**2. Connect the machine.** On the website, go to Settings, give the machine a
+name and press **Add machine**. It shows this command with the address and code
+filled in. Run it within 15 minutes; the code works once.
+
+```bash
+baton setup https://your-baton CODE
+```
+
+**3. Link each project.** Create the project on the website or from a Claude
+chat, then run this inside its folder and pick it from the list:
 
 ```bash
 baton link
 ```
 
-That adds Baton to Claude Code for that folder only, in your own config and not
-in the repository. If you keep several accounts apart with `CLAUDE_CONFIG_DIR`,
-pass `--config-dir` once for each. The folder's path is never sent to Baton.
+**4. Check it.** This shows what the machine is connected to and linked with:
+
+```bash
+baton status
+```
+
+Then start a new Claude Code session in the folder and ask what is open in Baton.
+
+Linking adds Baton to Claude Code for that folder only, in your own config and
+not in the repository. If you keep several accounts apart with
+`CLAUDE_CONFIG_DIR`, pass `--config-dir` once for each. The folder's path is
+never sent to Baton.
+
+| | |
+| - | - |
+| Update the command | Repeat step 1 |
+| Unlink a folder | `baton unlink` inside it |
+| Cut a machine off | Settings on the website → Remove |
+| Uninstall the command | `npm uninstall -g @oddjob-studio/baton` |
+
+| Problem | What to do |
+| - | - |
+| `baton` is not found after installing | Open a new terminal. With nvm, each Node version has its own commands, so repeat step 1 after switching |
+| `EACCES` while installing | Your Node needs administrator rights to install commands. Install Node with [nvm](https://github.com/nvm-sh/nvm) instead of using `sudo` |
+| PowerShell says running scripts is disabled | Use Command Prompt |
+| `npm update -g` stops with a 404 | This command is not in npm's registry. Update the others by name, such as `npm update -g typescript` |
+| "Could not run claude" | Check that `claude --version` works. On Windows, install Claude Code with its own installer, not npm |
+| The code is wrong, used or expired | Press Add machine again with the same name |
+| The machine is not recognised | It was removed in Settings. Repeat step 2, then step 3 in each folder |
 
 ## Who can do what
 
@@ -118,7 +161,8 @@ pass `--config-dir` once for each. The folder's path is never sent to Baton.
 | `src/web/` | The website |
 | `src/mcp/server.ts` | Claude's tools |
 | `src/signin.ts` | Asks the sign-in app who someone is. A copy of its `kit/signin.ts`; change it there |
-| `src/machine/cli.ts` | The `baton` command |
+| `src/machine/cli.js` | The `baton` command |
+| `src/machine/package.ts` | Packs that command for `npm install`, served at `/baton.tgz` |
 
 ```bash
 npm test

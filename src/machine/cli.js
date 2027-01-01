@@ -10,6 +10,9 @@ import { parseArgs } from "node:util";
  * The baton command, for the machines you work on. It does two things: trade a
  * pairing code for this machine's token, and tell Claude Code which project a
  * folder belongs to. It uses nothing but Node, and never sends a folder's path.
+ *
+ * Plain JavaScript, unlike the rest, because Node will not run TypeScript from
+ * an installed package. package.ts wraps it up for npm.
  */
 const USAGE = `usage:
   baton setup <address> <code>   Connect this machine. Get the code from Settings on the website.
@@ -22,24 +25,29 @@ If you keep several Claude accounts apart with CLAUDE_CONFIG_DIR, add
 
 const FILE = process.env.BATON_MACHINE_FILE ?? join(homedir(), ".baton", "machine.json");
 
-interface Saved {
-  server: string;
-  machine: string;
-  token: string;
-}
+/** @typedef {{ server: string, machine: string, token: string }} Saved */
 
 class Problem extends Error {}
 
-function saved(): Saved {
+/** @returns {Saved} */
+function saved() {
   try {
-    return JSON.parse(readFileSync(FILE, "utf8")) as Saved;
+    return JSON.parse(readFileSync(FILE, "utf8"));
   } catch {
     throw new Problem("This machine is not set up yet. Add it under Settings on the website, then run baton setup.");
   }
 }
 
-async function call(server: string, method: string, path: string, token?: string, body?: unknown): Promise<unknown> {
-  let res: Response;
+/**
+ * @param {string} server
+ * @param {string} method
+ * @param {string} path
+ * @param {string} [token]
+ * @param {unknown} [body]
+ * @returns {Promise<any>}
+ */
+async function call(server, method, path, token, body) {
+  let res;
   try {
     res = await fetch(`${server}/api${path}`, {
       method,
@@ -53,18 +61,23 @@ async function call(server: string, method: string, path: string, token?: string
       signal: AbortSignal.timeout(15_000),
     });
   } catch (err) {
-    const cause = (err as { cause?: Error }).cause?.message ?? (err as Error).message;
+    const cause = /** @type {any} */ (err).cause?.message ?? /** @type {Error} */ (err).message;
     throw new Problem(`Could not reach ${server}: ${cause}`);
   }
-  const data = (await res.json().catch(() => null)) as { error?: string } | null;
+  /** @type {any} */
+  const data = await res.json().catch(() => null);
   if (res.status === 401) throw new Problem(`${server} does not recognise this machine any more. Run baton setup again.`);
   if (!res.ok || data === null) throw new Problem(data?.error ?? `${server} answered with HTTP ${res.status}`);
   return data;
 }
 
-async function setup(address: string | undefined, code: string | undefined): Promise<void> {
+/**
+ * @param {string | undefined} address
+ * @param {string | undefined} code
+ */
+async function setup(address, code) {
   if (!address || !code) throw new Problem(USAGE);
-  let url: URL;
+  let url;
   try {
     url = new URL(address);
   } catch {
@@ -73,17 +86,18 @@ async function setup(address: string | undefined, code: string | undefined): Pro
   if (url.protocol !== "https:" && !["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)) {
     throw new Problem("Use the https:// address, so the token is not sent where others can read it.");
   }
-  const got = (await call(url.origin, "POST", "/pair", undefined, { code, platform: process.platform })) as {
-    machine: string;
-    token: string;
-  };
+  const got = await call(url.origin, "POST", "/pair", undefined, { code, platform: process.platform });
   mkdirSync(dirname(FILE), { recursive: true, mode: 0o700 });
   writeFileSync(FILE, `${JSON.stringify({ server: url.origin, ...got }, null, 2)}\n`, { mode: 0o600 });
   chmodSync(FILE, 0o600); // the mode above only applies to a new file
   console.log(`Connected as ${got.machine}. Next, run baton link inside a project's folder.`);
 }
 
-function claude(args: string[], configDir: string | undefined): { ok: boolean; output: string } {
+/**
+ * @param {string[]} args
+ * @param {string | undefined} configDir
+ */
+function claude(args, configDir) {
   const res = spawnSync("claude", args, {
     encoding: "utf8",
     env: configDir ? { ...process.env, CLAUDE_CONFIG_DIR: configDir } : process.env,
@@ -97,7 +111,8 @@ function claude(args: string[], configDir: string | undefined): { ok: boolean; o
   return { ok: res.status === 0, output: `${res.stdout}${res.stderr}`.trim() };
 }
 
-async function choose(projects: { id: string; name: string }[]): Promise<string> {
+/** @param {{ id: string, name: string }[]} projects */
+async function choose(projects) {
   if (projects.length === 0) throw new Problem("There are no projects yet. Create one on the website first.");
   if (!process.stdin.isTTY) throw new Problem("Say which project: baton link <project>");
   projects.forEach((p, i) => console.log(`  ${i + 1}. ${p.name}`));
@@ -107,13 +122,14 @@ async function choose(projects: { id: string; name: string }[]): Promise<string>
   return projects[Number(answer) - 1]?.id ?? answer;
 }
 
-async function link(wanted: string | undefined, configDirs: (string | undefined)[]): Promise<void> {
+/**
+ * @param {string | undefined} wanted
+ * @param {(string | undefined)[]} configDirs
+ */
+async function link(wanted, configDirs) {
   const { server, token } = saved();
-  const { projects } = (await call(server, "GET", "/projects", token)) as { projects: { id: string; name: string }[] };
-  const project = (await call(server, "POST", "/links", token, { project: wanted ?? (await choose(projects)) })) as {
-    id: string;
-    name: string;
-  };
+  const { projects } = await call(server, "GET", "/projects", token);
+  const project = await call(server, "POST", "/links", token, { project: wanted ?? (await choose(projects)) });
   for (const dir of configDirs) {
     // Local scope: kept in your own Claude config for this folder only, so
     // nothing lands in the repository for someone else to pull.
@@ -128,9 +144,11 @@ async function link(wanted: string | undefined, configDirs: (string | undefined)
   console.log(`This folder is now ${project.name}. Start a new Claude Code session here to use it.`);
 }
 
-async function unlink(configDirs: (string | undefined)[]): Promise<void> {
+/** @param {(string | undefined)[]} configDirs */
+async function unlink(configDirs) {
   const { server, token } = saved();
-  let project: string | undefined;
+  /** @type {string | undefined} */
+  let project;
   for (const dir of configDirs) {
     project ??= /x-baton-project:\s*(\S+)/i.exec(claude(["mcp", "get", "baton"], dir).output)?.[1];
     claude(["mcp", "remove", "--scope", "local", "baton"], dir);
@@ -139,13 +157,12 @@ async function unlink(configDirs: (string | undefined)[]): Promise<void> {
   console.log("This folder is no longer linked.");
 }
 
-async function status(): Promise<void> {
+async function status() {
   const { server, token } = saved();
-  const got = (await call(server, "GET", "/projects", token)) as {
-    machine: string;
-    projects: { name: string; linked: boolean }[];
-  };
-  const linked = got.projects.filter((p) => p.linked).map((p) => p.name);
+  const got = await call(server, "GET", "/projects", token);
+  /** @type {{ name: string, linked: boolean }[]} */
+  const projects = got.projects;
+  const linked = projects.filter((p) => p.linked).map((p) => p.name);
   console.log(`${got.machine}, connected to ${server}`);
   console.log(linked.length ? `Linked projects: ${linked.join(", ")}` : "No folders linked yet.");
 }
@@ -164,7 +181,7 @@ try {
   else if (command === "status") await status();
   else throw new Problem(USAGE);
 } catch (err) {
-  const expected = err instanceof Problem || (err as { code?: string }).code?.startsWith("ERR_PARSE_ARGS");
-  console.error(expected ? (err as Error).message : err);
+  const expected = err instanceof Problem || /** @type {any} */ (err).code?.startsWith("ERR_PARSE_ARGS");
+  console.error(expected ? /** @type {Error} */ (err).message : err);
   process.exitCode = 1;
 }
