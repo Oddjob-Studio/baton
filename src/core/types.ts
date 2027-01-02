@@ -40,6 +40,8 @@ export interface Project {
   vcs: Vcs;
   description: string;
   accountId: string | null;
+  /** Commands an unattended run must stop and ask about, one to a line. Only you can change it. */
+  askFirst?: string;
   version: number;
   createdAt: string;
   updatedAt: string;
@@ -84,6 +86,81 @@ export interface Note {
   createdAt: string;
   updatedAt: string;
   deletedAt: string | null;
+}
+
+export const RUN_STATES = ["released", "running", "needs_me", "answered", "done", "failed", "stopped"] as const;
+export type RunState = (typeof RUN_STATES)[number];
+
+/** Something a run was stopped from doing, which you can allow once. */
+export interface Ask {
+  id: string;
+  tool: string;
+  /** What it wanted to do, as JSON. */
+  input: string;
+}
+
+/** One unattended Claude session working on one task, which you released with a passkey. */
+export interface Run {
+  id: string;
+  projectId: string;
+  taskId: number;
+  machineId: string;
+  state: RunState;
+  /** The text you signed, and the signature. The worker checks them itself. */
+  order: string;
+  proof: string;
+  /** The same for your latest answer. */
+  answer: string | null;
+  answerProof: string | null;
+  /** How many times it has stopped to ask. An answer is for one of them. */
+  round: number;
+  asks: Ask[];
+  question: string | null;
+  branch: string | null;
+  commit: string | null;
+  report: string;
+  createdAt: string;
+  updatedAt: string;
+  /** When its worker was last heard from. */
+  beatAt: string | null;
+}
+
+/** What you sign to release a run. */
+export interface ReleaseOrder {
+  baton: 1;
+  kind: "release";
+  run: string;
+  server: string;
+  machine: string;
+  project: { id: string; name: string; about: string };
+  task: { id: number; title: string; body: string; notes: string[] };
+  instruction: string;
+  model: string;
+  askFirst: string[];
+  issuedAt: string;
+  expiresAt: string;
+}
+
+/** What you sign to answer one. */
+export interface AnswerOrder {
+  baton: 1;
+  kind: "answer";
+  run: string;
+  server: string;
+  round: number;
+  commit: string | null;
+  allow: Ask[];
+  refuse: Ask[];
+  message: string;
+  issuedAt: string;
+  expiresAt: string;
+}
+
+export interface Settings {
+  id: "main";
+  /** Where notifications go: an ntfy topic's address, or "". */
+  notifyUrl: string;
+  passkeys: { domain: string; keys: { id: string; name: string; jwk: Record<string, string> }[] } | null;
 }
 
 export interface Event {

@@ -7,7 +7,8 @@ the Claude apps and from Claude Code on any of your machines. Both see the same
 thing: what there is to do, what is being worked on, what is stuck, and what was
 found out along the way.
 
-It does not start work on its own. See [What comes next](#what-comes-next).
+It can also [run a task while you are away](#running-a-task-while-you-are-away):
+you release it with your passkey, and one of your machines does it.
 
 ## Using it
 
@@ -41,6 +42,59 @@ on the list with its notes intact.
 
 Deleted tasks and notes stay in the trash for 30 days. History keeps the earlier
 text of anything that gets rewritten, whoever rewrote it.
+
+## Running a task while you are away
+
+Open a task on your phone, press **Run unattended**, and confirm with your
+passkey. The machine you chose picks it up within half a minute. Claude works
+alone, on a new branch in a folder of its own, so your copy is left as it is. It
+never merges.
+
+You get one notification when it finishes, fails or needs you. If it needs you,
+the run's page shows the exact commands it wants. Tick the ones you allow, add a
+message if you like, and confirm once. The same session carries on, and each
+command you allowed can run once.
+
+It always stops before `git push`, `gh` and `npm publish`. Add your own, such as
+`./deploy.sh`, under **Ask me first** when you edit a project.
+
+For now a run is one task, in a Git project, for up to two hours, and a machine
+does one at a time.
+
+### Setting up a machine for it
+
+Do [Setting up a machine](#setting-up-a-machine) first, then:
+
+1. Update Claude Code with `claude update`. Runs need 2.1.259 or later. Sign it
+   in with `claude auth login`.
+2. Open Settings on the website once, and add an [ntfy](https://ntfy.sh) address
+   for notifications.
+3. If you linked the project before this existed, run `baton link` in it again,
+   so the machine remembers the folder.
+4. Leave this running in a terminal:
+
+```bash
+baton work
+```
+
+The first time, it lists your passkeys and asks whether to trust them. Run
+`baton trust` when you add or remove one. The computer has to stay awake.
+
+Runs cannot use your SSH keys. For them to push, the project's remote has to be
+an `https://` one that Git can sign in to without asking.
+
+### What protects you, and what does not
+
+- Your passkey signs everything Claude is given: the task, its notes, the
+  commands to ask about, the machine and the model. The worker checks that
+  signature itself, so neither Claude, a stolen machine token, nor someone
+  editing the database can start work or allow a command.
+- It does not protect you from Baton's own website being taken over, since that
+  page decides what you are shown before you sign.
+- Commands to ask about are matched by how they are written. Claude is told not
+  to work around them, and its own safety check is on as well, but a script that
+  pushes from the inside would not be caught. **Keep production logins off any
+  machine that runs this.**
 
 ## Running it
 
@@ -121,6 +175,8 @@ never sent to Baton.
 | Update the command | Repeat step 1 |
 | Unlink a folder | `baton unlink` inside it |
 | Cut a machine off | Settings on the website → Remove |
+| Run released tasks | `baton work` |
+| Change which passkeys it trusts | `baton trust` |
 | Uninstall the command | `npm uninstall -g @oddjob-studio/baton` |
 
 | Problem | What to do |
@@ -142,10 +198,10 @@ never sent to Baton.
 | Claude Code on a machine | That machine's token | The same |
 
 - Signing in lives in a separate app, Doorman, that your other tools can share. Baton keeps
-  no passkeys, and asks that app about each visitor at most once a minute. If it
+  only the public half of your passkeys, for workers to check signatures with, and asks that app about each visitor at most once a minute. If it
   is down you cannot get in, but your machines still can.
-- Nothing Claude or a machine holds opens the website. That is what will let releasing unattended work
-  belong to you alone.
+- Nothing Claude or a machine holds opens the website, and releasing work takes
+  your passkey as well.
 - Machine tokens are stored as hashes. Removing a machine in Settings cuts it off
   at once. Disconnecting a Claude app, in the sign-in app, takes up to a minute.
 - A machine's own token is readable by anything running as you on that machine,
@@ -162,7 +218,9 @@ never sent to Baton.
 | `src/mcp/server.ts` | Claude's tools |
 | `src/signin.ts` | Asks the sign-in app who someone is. A copy of its `kit/signin.ts`; change it there |
 | `src/machine/cli.js` | The `baton` command |
-| `src/machine/package.ts` | Packs that command for `npm install`, served at `/baton.tgz` |
+| `src/machine/worker.js` | `baton work`: runs Claude on released tasks |
+| `src/machine/signed.js` | Checks a passkey's signature, on the server and on each machine |
+| `src/machine/package.ts` | Packs the command for `npm install`, served at `/baton.tgz` |
 
 ```bash
 npm test
@@ -172,15 +230,9 @@ npm test
 
 Agreed, and not built:
 
-1. **Prove the hard part.** A Claude Code run hits something it may not do, you
-   allow it from your phone, and the same session carries on. Runs use
-   `--permission-mode auto --permission-prompts none`, so nothing ever prompts;
-   what is unproven is resuming with permission for just the blocked command.
-2. **Runs.** One Claude session over one or more tasks, with an instruction, a
-   machine, an account and a model. You release a run on the website with a
-   passkey, which signs all of it. It cannot be done over MCP. Anything that
-   stops a run reaches you as one notification, answered on the website.
-3. **A launcher on each machine**, which checks for released runs, verifies the
-   signature itself and starts Claude. The Windows desktop first, then the Macs.
-   Git projects run in a separate worktree, others from a copy.
-4. **Later:** other AI providers, recurring runs, usage history.
+1. **Try it on Windows.** The worker has only been run on a Mac.
+2. **Several tasks in one run**, finishing what it can before stopping.
+3. **Choosing the Claude account** for a run.
+4. **Projects that are not in Git**, run from a copy.
+5. **Starting the worker with the computer**, rather than from a terminal.
+6. **Later:** other AI providers, recurring runs, usage history.

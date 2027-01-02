@@ -32,11 +32,19 @@ export function safeNext(value: unknown): string {
   }
 }
 
+/** What is needed to ask for a signature from your passkeys, and to check one. */
+export interface PublicKeys {
+  domain: string;
+  keys: { id: string; name: string; jwk: Record<string, string> }[];
+}
+
 export interface SignIn {
   routes: Router;
   /** Sends anyone who is not signed in off to do so, and brings them back. */
   required: RequestHandler;
   signedIn(req: Request): Promise<boolean>;
+  /** The public halves of your passkeys. Only works while you are signed in. */
+  publicKeys(req: Request): Promise<PublicKeys>;
   /** Who a token sent to /mcp belongs to, or null if it does not open this tool. */
   claude(token: string): Promise<{ clientId: string; client: string } | null>;
   /** The reply that makes Claude start signing in. */
@@ -148,6 +156,11 @@ export function createSignIn(opts: { authUrl: string; id: string; name: string; 
   return {
     routes,
     signedIn,
+    publicKeys: async (req) => {
+      const res = await tell("/keys", { token: cookie(req, SESSION), resource: here });
+      if (!res.ok) throw new SignInUnavailable(`the sign-in app at ${auth} did not share your passkeys: ${res.status}`);
+      return (await res.json()) as PublicKeys;
+    },
     required: async (req, res, next) => {
       if (await signedIn(req)) return next();
       res.redirect(303, `/login?next=${encodeURIComponent(req.method === "GET" ? req.originalUrl : "/")}`);

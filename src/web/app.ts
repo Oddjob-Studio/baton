@@ -1,8 +1,11 @@
+import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import express, { type NextFunction, type Request, type Response, type Router } from "express";
 import { TRASH_DAYS, type Notebook } from "../core/notebook.ts";
 import type { Store } from "../core/store.ts";
-import { Conflict, NotFound, RuleError, YOU, type Event, type Priority, type Task } from "../core/types.ts";
+import { Conflict, NotFound, RuleError, YOU, type AnswerOrder, type Event, type Priority, type ReleaseOrder, type Task } from "../core/types.ts";
+import { challengeFor, checkSigned, type Proof } from "../machine/signed.js";
+import { notify } from "../notify.ts";
 import { safeNext, SignInUnavailable, type SignIn } from "../signin.ts";
 import type { Html } from "./html.ts";
 import * as view from "./views.ts";
@@ -206,6 +209,8 @@ export function webRouter(opts: {
       subtasks: book.subtasks(task.id),
       dependsOn: task.dependsOn.map((id) => book.task(id)),
       dependents: book.dependents(task.id),
+      runs: book.runs({ taskId: task.id }),
+      canRun: book.project(task.projectId).vcs === "git" && book.machinesFor(task.projectId).length > 0,
       notes: book.notes({ taskId: task.id }),
       history: named(book, await store.events({ taskId: task.id }, PAGE)),
       names: names(book),
@@ -249,6 +254,89 @@ export function webRouter(opts: {
     await store.change((book) => book.deleteTask(YOU, task.id));
     res.redirect(303, `/p/${task.projectId}`);
   });
+
+  // ------------------------------------------------------- unattended runs
+
+  /** Your passkeys' public halves, kept so that workers can be given them too. */
+  const passkeys = async (req: Request) => {
+    const found = await signin.publicKeys(req);
+    await store.view().then((book) => {
+      const draft = book.draft();
+      draft.setPasskeys(found);
+      return draft.touched.size ? store.change((b) => b.setPasskeys(found)) : undefined;
+    });
+    return found;
+  };
+  /** For the page's script, which wants reasons rather than pages. */
+  const json = (fn: (req: Request) => Promise<unknown>) => async (req: Request, res: Response): Promise<void> => {
+    try {
+      res.json(await fn(req));
+    } catch (err) {
+      if (!(err instanceof RuleError || err instanceof NotFound || err instanceof SignInUnavailable)) throw err;
+      res.status(err instanceof SignInUnavailable ? 503 : 400)
+        .json({ error: err instanceof SignInUnavailable ? "The sign-in app is not answering. Try again in a moment." : `${capital(err.message)}.` });
+    }
+  };
+  const capital = (s: string): string => s[0]!.toUpperCase() + s.slice(1);
+  const toSign = async (req: Request, order: object) => {
+    const text = JSON.stringify(order);
+    if (Buffer.byteLength(text) > 300_000) throw new RuleError("that is too much text for one run; shorten the task or its notes");
+    const { domain, keys } = await passkeys(req);
+    return { order: text, challenge: challengeFor(text), domain, keys: keys.map((k) => k.id) };
+  };
+
+  router.get("/t/:id/release", async (req, res) => {
+    const book = await store.view();
+    const task = book.task(idOf(req));
+    const machines = book.machinesFor(task.projectId).filter((m) => task.machineId === null || m.id === task.machineId);
+    if (!machines[0]) throw new RuleError("link this project on a machine first");
+    const order = book.draftRelease(task.id, { run: "", server: origin, machineId: machines[0].id, instruction: "", model: "default" });
+    page(res, view.releasePage({ order, machines }));
+  });
+  router.post("/t/:id/release", json(async (req) => {
+    const f = form(req);
+    const book = await store.view();
+    return toSign(req, book.draftRelease(idOf(req), {
+      run: randomUUID(), server: origin, machineId: f.machineId ?? "", instruction: f.instruction ?? "", model: f.model ?? "",
+    }));
+  }));
+  router.get("/r/:id", async (req, res) => {
+    const book = await store.view();
+    const run = book.run(String(req.params.id));
+    page(res, view.runPage({
+      run, order: JSON.parse(run.order) as ReleaseOrder, machine: book.machine(run.machineId),
+    }));
+  });
+  router.post("/r/:id/answer", json(async (req) => {
+    const { allow, message } = (req.body ?? {}) as Record<string, unknown>;
+    const book = await store.view();
+    return toSign(req, book.draftAnswer(String(req.params.id), {
+      server: origin, allow: [allow ?? []].flat().map(String), message: String(message ?? ""),
+    }));
+  }));
+  router.post("/r/:id/stop", async (req, res) => {
+    const id = String(req.params.id);
+    await store.change((book) => book.stopRun(id));
+    res.redirect(303, `/r/${id}`);
+  });
+  /** Both kinds of signed order arrive here. */
+  router.post("/runs", express.json({ limit: "500kb" }), json(async (req) => {
+    const { order, proof } = (req.body ?? {}) as { order?: unknown; proof?: Proof };
+    if (typeof order !== "string" || typeof proof !== "object") throw new RuleError("nothing was signed");
+    const trusted = await passkeys(req);
+    try {
+      checkSigned(order, proof, trusted, origin);
+    } catch (err) {
+      throw new RuleError((err as Error).message);
+    }
+    const signed = { order, proof: JSON.stringify({
+      id: proof.id, clientDataJSON: proof.clientDataJSON, authenticatorData: proof.authenticatorData, signature: proof.signature,
+    }) };
+    const said = JSON.parse(order) as ReleaseOrder | AnswerOrder;
+    if (said.server !== origin) throw new RuleError("that was signed for another address");
+    const run = await store.change((book) => (said.kind === "release" ? book.release(said, signed) : book.answerRun(said, signed)));
+    return { next: `/r/${run.id}` };
+  }));
 
   router.get("/p/:id/notes/new", async (req, res) =>
     page(res, view.noteForm({ project: projectOf(await store.view(), req) })));
@@ -330,10 +418,22 @@ export function webRouter(opts: {
       accounts: book.accounts(),
       archived: book.projects(true),
       base: publicUrl,
+      notifyUrl: book.settings().notifyUrl,
       pairing,
     }));
   };
-  router.get("/settings", (_req, res) => settings(res));
+  router.get("/settings", async (req, res) => {
+    // So that a worker has them to ask about. The page is still useful without.
+    await passkeys(req).catch((err) => console.error("[passkeys]", (err as Error).message));
+    await settings(res);
+  });
+  router.post("/settings/notify", async (req, res) => {
+    const url = form(req).notifyUrl ?? "";
+    await store.change((book) => book.setNotifyUrl(url));
+    const sent = await notify((await store.view()).settings().notifyUrl, { title: "Baton can reach you", body: "This is a test.", link: publicUrl });
+    if (url && !sent) throw new RuleError("saved, but the test message could not be sent; check the address");
+    res.redirect(303, "/settings");
+  });
   router.post("/settings/machines", async (req, res) => {
     const name = form(req).name ?? "";
     // Shown in this response only, never stored readable or put in a URL.
