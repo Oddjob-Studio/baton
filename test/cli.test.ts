@@ -68,3 +68,45 @@ test("set up, link for two accounts, check, and unlink", async () => {
   assert.equal(cut.code, 1);
   assert.match(cut.out, /does not recognise this machine/);
 });
+
+test("create a project through the API, link, and handle duplicates", async () => {
+  await install;
+  const code = await t.store.createPairingCode("Builder");
+  assert.match((await baton("setup", t.url, code)).out, /Connected as Builder/);
+  const { token } = JSON.parse(readFileSync(file, "utf8")) as { token: string };
+
+  // Create a project with Git
+  const res = await fetch(`${t.url}/api/projects`, {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
+    body: JSON.stringify({ name: "New App", vcs: "git" }),
+  });
+  assert.equal(res.status, 200);
+  const created = (await res.json()) as { id: string; name: string };
+  assert.equal(created.id, "new-app");
+  assert.equal(created.name, "New App");
+  assert.equal((await t.view()).project("new-app").vcs, "git");
+
+  // Link it through the CLI
+  const linked = await baton("link", "New App");
+  assert.equal(linked.code, 0);
+  assert.match(linked.out, /This folder is now New App/);
+
+  // Duplicate name returns an error
+  const dup = await fetch(`${t.url}/api/projects`, {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
+    body: JSON.stringify({ name: "New App", vcs: "git" }),
+  });
+  assert.equal(dup.status, 400);
+  assert.match(((await dup.json()) as { error: string }).error, /already a project called/);
+
+  // A folder not in Git creates with vcs: none
+  const noGit = await fetch(`${t.url}/api/projects`, {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
+    body: JSON.stringify({ name: "Docs Only", vcs: "none" }),
+  });
+  assert.equal(noGit.status, 200);
+  assert.equal((await t.view()).project("docs-only").vcs, "none");
+});
