@@ -25,29 +25,39 @@ function entry(name: string, text: string): Buffer {
   return Buffer.concat([header, body, Buffer.alloc((512 - (body.length % 512)) % 512)]);
 }
 
-let built: Buffer | undefined;
-
-/**
- * The baton command as a package npm can install straight from this server's
- * address. Nothing to publish, and it always matches the server it talks to.
- */
-export function batonPackage(): Buffer {
-  if (built) return built;
+/** What is in the npm package, by file name. */
+export function packageFiles(): Record<string, string> {
   const { version } = JSON.parse(read("../../package.json")) as { version: string };
-  built = gzipSync(Buffer.concat([
-    entry("package/package.json", JSON.stringify({
+  return {
+    "package.json": JSON.stringify({
       // Scoped, because plain "baton" on npm is somebody else's.
-      name: "@oddjob-studio/baton",
+      name: "@oddjobs/baton",
       version,
-      description: "Connects this machine to your Baton notebook",
+      description: "Connects this machine to your Baton notebook, and runs the tasks you release",
       type: "module",
       bin: { baton: "baton.js" },
       engines: { node: ">=20" },
-    }, null, 2)),
-    entry("package/baton.js", read("cli.js")),
-    entry("package/worker.js", read("worker.js")),
-    entry("package/signed.js", read("signed.js")),
+      // npm checks this against the repository that publishes.
+      repository: { type: "git", url: "git+https://github.com/Oddjob-Studio/baton.git" },
+    }, null, 2),
+    "README.md": "# baton\n\nThe command for machines that use a [Baton](https://github.com/Oddjob-Studio/baton) notebook. " +
+      "It connects the machine, links folders to projects, and runs the tasks you release.\n\n" +
+      "```bash\nnpm install -g @oddjobs/baton\n```\n\nRun `baton` to see what it can do.\n",
+    "baton.js": read("cli.js"),
+    "worker.js": read("worker.js"),
+    "signed.js": read("signed.js"),
+  };
+}
+
+let built: Buffer | undefined;
+
+/**
+ * The same package as one file, served by this server. It always matches the
+ * server it came from, whatever npm has.
+ */
+export function batonPackage(): Buffer {
+  return (built ??= gzipSync(Buffer.concat([
+    ...Object.entries(packageFiles()).map(([name, text]) => entry(`package/${name}`, text)),
     Buffer.alloc(1024),
-  ]));
-  return built;
+  ])));
 }
