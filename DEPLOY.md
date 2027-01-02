@@ -87,6 +87,25 @@ halves, so when updating both, **deploy it before Baton**. Repeat the
 `--only firestore` command in step 2 as well, for the new index settings. Then
 see "Running a task while you are away" in the [README](README.md).
 
+## 9. Publishing the command
+
+The `baton` command is on npm as `@oddjobs/baton`. When it changes, raise the
+version in `package.json`, merge, deploy, then push a matching tag:
+
+```bash
+git tag v0.3.0 && git push origin v0.3.0
+```
+
+GitHub publishes it from there, with no token stored anywhere. npm has to be
+told once to trust that, which needs the package to exist already:
+
+1. Sign in with `npm login`, and publish the first version from your own server:
+   `npm publish https://your-baton/baton.tgz --access public`.
+2. On npmjs.com, open the package's settings and add a trusted publisher: GitHub
+   Actions, `Oddjob-Studio`, `baton`, `publish.yml`, no environment. Allow
+   **npm publish** as well as staged publishing. The setting lapses if nothing is
+   published through it within two days.
+
 ## What it costs
 
 Most pages read a handful of documents. Starting up after a quiet spell reads

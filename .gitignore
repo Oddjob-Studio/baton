@@ -18,3 +18,5 @@ managed-settings.json
 
 # The Firestore emulator.
 *-debug.log
+
+package/
