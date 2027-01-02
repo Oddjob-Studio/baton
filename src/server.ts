@@ -118,6 +118,17 @@ export function buildApp(
       projects: book.projects().map((p) => ({ id: p.id, name: p.name, linked: linked(p.id) })),
     });
   });
+  api.post("/projects", async (req, res) => {
+    const machine = await machineOf(req);
+    const got = (req.body ?? {}) as Record<string, unknown>;
+    res.json(await store.change((book) => {
+      const project = book.createProject(
+        { kind: "claude", label: machine.name },
+        { name: String(got.name ?? ""), kind: "code", vcs: typeof got.vcs === "string" ? got.vcs : undefined },
+      );
+      return { id: project.id, name: project.name };
+    }));
+  });
   api.post("/links", async (req, res) => {
     const machine = await machineOf(req);
     const wanted = String((req.body as Record<string, unknown> | undefined)?.project ?? "");

@@ -150,8 +150,8 @@ filled in. Run it within 15 minutes; the code works once.
 baton setup https://your-baton CODE
 ```
 
-**3. Link each project.** Create the project on the website or from a Claude
-chat, then run this inside its folder and pick it from the list:
+**3. Link each project.** Run this inside its folder and pick the project from
+the list, or create a new one right there:
 
 ```bash
 baton link

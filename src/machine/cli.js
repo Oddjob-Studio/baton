@@ -2,7 +2,7 @@
 import { spawnSync } from "node:child_process";
 import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { parseArgs } from "node:util";
 import { fingerprint } from "./signed.js";
@@ -130,14 +130,53 @@ function claude(args, configDir) {
   return { ok: res.status === 0, output: `${res.stdout}${res.stderr}`.trim() };
 }
 
-/** @param {{ id: string, name: string }[]} projects */
-async function choose(projects) {
-  if (projects.length === 0) throw new Problem("There are no projects yet. Create one on the website first.");
+/** @returns {boolean} */
+function detectGit() {
+  return spawnSync("git", ["rev-parse", "--is-inside-work-tree"], { encoding: "utf8" }).status === 0;
+}
+
+/**
+ * @param {string} server
+ * @param {string} token
+ * @returns {Promise<string>}
+ */
+async function createNewProject(server, token) {
+  const suggested = basename(process.cwd());
+  const rl = createInterface({ input: process.stdin, output: process.stdout });
+  const name = (await rl.question(`Project name [${suggested}]: `)).trim() || suggested;
+  rl.close();
+  const vcs = detectGit() ? "git" : "none";
+  try {
+    const created = await call(server, "POST", "/projects", token, { name, vcs });
+    console.log(`Created ${created.name}.`);
+    return created.id;
+  } catch (err) {
+    if (!(err instanceof Problem) || !/already a project called/.test(/** @type {Error} */ (err).message)) throw err;
+    const rl2 = createInterface({ input: process.stdin, output: process.stdout });
+    const answer = (await rl2.question(`${/** @type {Error} */ (err).message}. Link to it instead? `)).trim().toLowerCase();
+    rl2.close();
+    if (answer === "yes" || answer === "y") return name;
+    throw new Problem("Not linked.");
+  }
+}
+
+/**
+ * @param {string} server
+ * @param {string} token
+ * @param {{ id: string, name: string }[]} projects
+ */
+async function choose(server, token, projects) {
+  if (projects.length === 0) {
+    if (!process.stdin.isTTY) throw new Problem("There are no projects yet. Run baton link in a terminal to create one.");
+    return createNewProject(server, token);
+  }
   if (!process.stdin.isTTY) throw new Problem("Say which project: baton link <project>");
   projects.forEach((p, i) => console.log(`  ${i + 1}. ${p.name}`));
+  console.log(`  ${projects.length + 1}. New project`);
   const rl = createInterface({ input: process.stdin, output: process.stdout });
   const answer = (await rl.question("Which project is this folder? ")).trim();
   rl.close();
+  if (Number(answer) === projects.length + 1) return createNewProject(server, token);
   return projects[Number(answer) - 1]?.id ?? answer;
 }
 
@@ -148,7 +187,7 @@ async function choose(projects) {
 async function link(wanted, configDirs) {
   const { server, token } = saved();
   const { projects } = await call(server, "GET", "/projects", token);
-  const project = await call(server, "POST", "/links", token, { project: wanted ?? (await choose(projects)) });
+  const project = await call(server, "POST", "/links", token, { project: wanted ?? (await choose(server, token, projects)) });
   for (const dir of configDirs) {
     // Local scope: kept in your own Claude config for this folder only, so
     // nothing lands in the repository for someone else to pull.

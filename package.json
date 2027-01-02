@@ -1,6 +1,6 @@
 {
   "name": "baton",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "private": true,
   "type": "module",
   "description": "A notebook of projects, tasks and notes, shared between you and Claude",
