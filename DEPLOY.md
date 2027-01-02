@@ -78,7 +78,7 @@ are made; see that app's DEPLOY.md if you have none yet.
 
 ## 7. Connect Claude
 
-See "Connecting Claude" in the [README](README.md).
+See "Connecting Claude" and "Setting up a machine" in the [README](README.md).
 
 ## What it costs
 

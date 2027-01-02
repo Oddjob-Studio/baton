@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
-import { chmodSync, mkdtempSync, readFileSync, statSync, writeFileSync, existsSync } from "node:fs";
+import { execFile, spawn } from "node:child_process";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
+import { promisify } from "node:util";
 import { YOU } from "../src/core/types.ts";
 import { start } from "./helpers.ts";
 
@@ -21,9 +22,13 @@ if (process.argv[3] === "get") console.log("  X-Baton-Project: my-site");
 `);
 chmodSync(join(dir, "claude"), 0o755);
 
+// Installed the way a machine gets it, so what is tested is what people run.
+const prefix = join(dir, "npm");
+const install = promisify(execFile)("npm", ["install", "-g", "--prefix", prefix, "--cache", join(dir, "cache"), "--no-audit", "--no-fund", `${t.url}/baton.tgz`]);
+
 const baton = (...args: string[]) =>
   new Promise<{ code: number | null; out: string }>((done) => {
-    const child = spawn(process.execPath, ["--no-warnings", join(import.meta.dirname, "../src/machine/cli.ts"), ...args], {
+    const child = spawn(join(prefix, "bin", "baton"), args, {
       env: { ...process.env, PATH: `${dir}:${process.env.PATH}`, BATON_MACHINE_FILE: file, CLAUDE_CONFIG_DIR: undefined },
     });
     let out = "";
@@ -33,6 +38,7 @@ const baton = (...args: string[]) =>
   });
 
 test("set up, link for two accounts, check, and unlink", async () => {
+  await install;
   assert.match((await baton("link", "my-site")).out, /not set up yet/);
   assert.match((await baton("setup", "http://baton.example.com", "X")).out, /Use the https/);
   assert.match((await baton("setup", t.url, "WRONG-CODE")).out, /wrong, used or expired/);
