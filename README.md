@@ -136,10 +136,10 @@ Works on macOS, Windows and Linux. The machine needs
 [Claude Code](https://code.claude.com/docs/en/setup). You do not need a copy of
 this repository.
 
-**1. Install the command.** Your own Baton serves it:
+**1. Install the command:**
 
 ```bash
-npm install -g https://your-baton/baton.tgz
+npm install -g @oddjobs/baton
 ```
 
 **2. Connect the machine.** On the website, go to Settings, give the machine a
@@ -177,14 +177,14 @@ never sent to Baton.
 | Cut a machine off | Settings on the website → Remove |
 | Run released tasks | `baton work` |
 | Change which passkeys it trusts | `baton trust` |
-| Uninstall the command | `npm uninstall -g @oddjob-studio/baton` |
+| Uninstall the command | `npm uninstall -g @oddjobs/baton` |
 
 | Problem | What to do |
 | - | - |
 | `baton` is not found after installing | Open a new terminal. With nvm, each Node version has its own commands, so repeat step 1 after switching |
 | `EACCES` while installing | Your Node needs administrator rights to install commands. Install Node with [nvm](https://github.com/nvm-sh/nvm) instead of using `sudo` |
 | PowerShell says running scripts is disabled | Use Command Prompt |
-| `npm update -g` stops with a 404 | This command is not in npm's registry. Update the others by name, such as `npm update -g typescript` |
+| Installing stops with `EEXIST`, or `npm update -g` with a 404 | You have the command under its old name. Run `npm uninstall -g @oddjob-studio/baton`, then repeat step 1 |
 | "Could not run claude" | Check that `claude --version` works. On Windows, install Claude Code with its own installer, not npm |
 | The code is wrong, used or expired | Press Add machine again with the same name |
 | The machine is not recognised | It was removed in Settings. Repeat step 2, then step 3 in each folder |
@@ -220,7 +220,7 @@ never sent to Baton.
 | `src/machine/cli.js` | The `baton` command |
 | `src/machine/worker.js` | `baton work`: runs Claude on released tasks |
 | `src/machine/signed.js` | Checks a passkey's signature, on the server and on each machine |
-| `src/machine/package.ts` | Packs the command for `npm install`, served at `/baton.tgz` |
+| `src/machine/package.ts` | Packs the command for npm. Your Baton also serves it at `/baton.tgz` |
 
 ```bash
 npm test
