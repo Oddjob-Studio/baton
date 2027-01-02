@@ -8,11 +8,16 @@ import {
   VCS,
   type Account,
   type Actor,
+  type AnswerOrder,
+  type Ask,
   type Event,
   type Machine,
   type Note,
   type Priority,
   type Project,
+  type ReleaseOrder,
+  type Run,
+  type Settings,
   type Task,
   type TaskState,
 } from "./types.ts";
@@ -25,6 +30,23 @@ const MINUTE = 60_000;
  */
 export const CLAIM_MS = 2 * 60 * MINUTE;
 export const TRASH_DAYS = 30;
+/** How long something you signed stays good for a worker to pick up. */
+export const RELEASE_MS = 24 * 60 * MINUTE;
+/** A busy worker checks in every half minute. */
+const LOST_MS = 5 * 60_000;
+export const MODELS = ["default", "sonnet", "opus"] as const;
+/** Every run has to ask about these: they reach beyond its own branch. */
+export const ALWAYS_ASK = ["git push", "gh", "npm publish"];
+
+export const isActive = (r: Run): boolean => ["released", "running", "needs_me", "answered"].includes(r.state);
+
+/** The start of a command on each line, such as "./deploy.sh" or "terraform apply". */
+function commandList(value: string): string[] {
+  const lines = value.split("\n").map((l) => l.trim().replace(/\s+/g, " ")).filter(Boolean);
+  const bad = lines.find((l) => !/^[\w./~@:=+-]+( [\w./~@:=+-]+)*$/.test(l) || l.length > 200);
+  if (bad) throw new RuleError(`"${bad}" has to be the plain start of a command, such as "./deploy.sh" or "terraform apply"`);
+  return [...new Set(lines)];
+}
 
 function text(value: string, what: string, max: number, required = true): string {
   const out = value.replace(/\r\n/g, "\n").trim();
@@ -95,9 +117,11 @@ export interface Records {
   projects: Map<string, ProjectRecord>;
   tasks: Map<number, TaskRecord>;
   notes: Map<number, Note>;
+  runs: Map<string, Run>;
+  settings: Map<string, Settings>;
 }
 export type Table = keyof Records;
-export const TABLES: readonly Table[] = ["accounts", "machines", "projects", "tasks", "notes"];
+export const TABLES: readonly Table[] = ["accounts", "machines", "projects", "tasks", "notes", "runs", "settings"];
 export interface Counters {
   task: number;
   note: number;
@@ -105,6 +129,7 @@ export interface Counters {
 }
 export const emptyRecords = (): Records => ({
   accounts: new Map(), machines: new Map(), projects: new Map(), tasks: new Map(), notes: new Map(),
+  runs: new Map(), settings: new Map(),
 });
 
 const byName = (a: { name: string }, b: { name: string }): number => a.name.localeCompare(b.name);
@@ -144,7 +169,7 @@ export class Notebook {
     return new Notebook(
       {
         accounts: new Map(r.accounts), machines: new Map(r.machines), projects: new Map(r.projects),
-        tasks: new Map(r.tasks), notes: new Map(r.notes),
+        tasks: new Map(r.tasks), notes: new Map(r.notes), runs: new Map(r.runs), settings: new Map(r.settings),
       },
       this.counters,
       this.#now,
@@ -291,6 +316,7 @@ export class Notebook {
   removeMachine(id: string): void {
     const machine = this.#records.machines.get(id);
     if (!machine) return;
+    for (const r of this.runs()) if (r.machineId === id && isActive(r)) this.stopRun(r.id, `${machine.name} was removed`);
     this.#put("machines", { ...machine, tokenHash: null });
     for (const t of this.#records.tasks.values()) if (t.machineId === id) this.#setTask(t.id, { machineId: null });
     for (const p of this.#records.projects.values()) this.unlinkMachine(p.id, id);
@@ -367,13 +393,16 @@ export class Notebook {
   updateProject(
     actor: Actor,
     id: string,
-    patch: { name?: string; kind?: string; vcs?: string; description?: string; accountId?: string | null },
+    patch: { name?: string; kind?: string; vcs?: string; description?: string; accountId?: string | null; askFirst?: string },
     expectedVersion?: number,
   ): Project {
     const project = this.#project(id);
+    const askFirst = patch.askFirst === undefined ? undefined : commandList(patch.askFirst).join("\n");
+    if (askFirst !== undefined && actor.kind !== "you") throw new RuleError("only the user can change what runs must ask about");
     const changes = this.#patch(
       project,
       {
+        askFirst: askFirst === (project.askFirst ?? "") ? undefined : askFirst,
         name: patch.name === undefined ? undefined : titleText(patch.name),
         kind: patch.kind === undefined ? undefined : oneOf(patch.kind, KINDS, "the project type"),
         vcs: patch.vcs === undefined ? undefined : oneOf(patch.vcs, VCS, "version control"),
@@ -390,6 +419,7 @@ export class Notebook {
   archiveProject(actor: Actor, id: string, archived: boolean): void {
     const project = this.#project(id);
     if ((project.archivedAt !== null) === archived) return;
+    if (archived && this.runs({ projectId: project.id }).some(isActive)) throw new RuleError("a run is going in this project; stop it first");
     this.#put("projects", { ...project, archivedAt: archived ? this.#iso() : null });
     this.#log(actor, archived ? "archived the project" : "restored the project", { projectId: project.id });
   }
@@ -662,6 +692,7 @@ export class Notebook {
     let task: Task | undefined;
     if ("taskId" in want) {
       task = this.task(want.taskId);
+      this.#noRun(task.id);
       this.#activeProject(task.projectId);
       if (task.state === "done") throw new RuleError(`#${task.id} is done; reopen it first`);
       if (task.state === "in_progress" && !want.takeOver) {
@@ -696,6 +727,7 @@ export class Notebook {
   setState(actor: Actor, id: number, to: string, opts: { claim?: string; question?: string } = {}): Task {
     const state = oneOf(to, STATES, "the state");
     const task = this.task(id);
+    this.#noRun(id);
     if (actor.kind === "claude") {
       if (state === "in_progress") throw new RuleError("claim a task to start it");
       const held = this.#records.tasks.get(id)!.claim;
@@ -754,6 +786,7 @@ export class Notebook {
     const task = this.task(id);
     const family = [task];
     for (const at of family) family.push(...this.subtasks(at.id));
+    for (const t of family) this.#noRun(t.id);
     if (actor.kind === "claude") {
       const busy = family.find((t) => t.state === "in_progress");
       if (busy) throw new RuleError(`#${busy.id} is being worked on by ${busy.claimedBy}`);
@@ -859,6 +892,194 @@ export class Notebook {
     this.#put("notes", { ...note, deletedAt: null });
     this.#log(actor, "restored a note", { projectId: note.projectId, taskId: note.taskId, noteId: id });
     return this.note(id);
+  }
+
+  // ------------------------------------------------------------------- runs
+
+  /** Newest first. */
+  runs(on: { projectId?: string; taskId?: number } = {}): Run[] {
+    return [...this.#records.runs.values()]
+      .filter((r) => (on.projectId === undefined || r.projectId === on.projectId) &&
+        (on.taskId === undefined || r.taskId === on.taskId))
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  }
+
+  run(id: string): Run {
+    const run = this.#records.runs.get(id);
+    if (!run) throw new NotFound("there is no such run");
+    return run;
+  }
+
+  /** While a run has a task, the run is what moves it. */
+  #noRun(taskId: number): void {
+    if (this.runs({ taskId }).some(isActive)) throw new RuleError(`#${taskId} has an unattended run on it; stop that first`);
+  }
+
+  #setRun(run: Run, next: Partial<Run>): Run {
+    const saved = { ...run, ...next, updatedAt: this.#iso() };
+    this.#put("runs", saved);
+    return saved;
+  }
+
+  /** Puts the run's task where the run has got to. */
+  #follow(run: Run, state: TaskState, action: string, question: string | null = null): void {
+    const task = this.#records.tasks.get(run.taskId);
+    if (!task || task.deletedAt !== null) return;
+    const machine = this.machine(run.machineId).name;
+    this.#setTask(task.id, {
+      state, question, claim: null, claimExpiresAt: null, updatedAt: this.#iso(), doneAt: null,
+      claimedBy: state === "in_progress" ? `a run on ${machine}` : null,
+    });
+    this.#log({ kind: "claude", label: machine }, action, { projectId: task.projectId, taskId: task.id });
+  }
+
+  /** What you would be signing. Nothing is saved until you have. */
+  draftRelease(taskId: number, opts: { run: string; server: string; machineId: string; instruction: string; model: string }): ReleaseOrder {
+    const task = this.task(taskId);
+    const project = this.#activeProject(task.projectId);
+    this.#noRun(taskId);
+    if (!Notebook.isReady(task)) throw new RuleError(`#${taskId} has to be open, with nothing it is waiting on`);
+    if (project.vcs !== "git") throw new RuleError("only projects that use Git can be run unattended so far");
+    const machine = this.machinesFor(project.id).find((m) => m.id === opts.machineId);
+    if (!machine) throw new RuleError("pick a machine this project is linked on");
+    if (task.machineId !== null && task.machineId !== machine.id) throw new RuleError(`#${taskId} has to run on another machine`);
+    return {
+      baton: 1, kind: "release", run: opts.run, server: opts.server, machine: machine.id,
+      project: { id: project.id, name: project.name, about: project.description },
+      task: {
+        id: task.id, title: task.title, body: task.body,
+        notes: this.notes({ taskId }).map((n) => (n.title ? `${n.title}\n${n.body}` : n.body)),
+      },
+      instruction: text(opts.instruction, "the instruction", 20_000, false),
+      model: oneOf(opts.model, MODELS, "the model"),
+      askFirst: commandList(`${ALWAYS_ASK.join("\n")}\n${project.askFirst ?? ""}`),
+      issuedAt: this.#iso(), expiresAt: this.#iso(RELEASE_MS),
+    };
+  }
+
+  /** The signature has been checked by now; this checks that it still applies. */
+  release(order: ReleaseOrder, signed: { order: string; proof: string }): Run {
+    if (order.expiresAt <= this.#iso()) throw new RuleError("that took too long; release it again");
+    if (this.#records.runs.has(order.run)) throw new RuleError("that run was already released");
+    const now = this.draftRelease(order.task.id, { ...order, machineId: order.machine });
+    const same = (o: ReleaseOrder): string => JSON.stringify([o.server, o.project, o.task, o.askFirst]);
+    if (same(now) !== same(order)) throw new Conflict("the task changed while you were releasing it; look again");
+    const run: Run = {
+      id: order.run, projectId: order.project.id, taskId: order.task.id, machineId: order.machine, state: "released",
+      ...signed, answer: null, answerProof: null, round: 0, asks: [], question: null, branch: null, commit: null, report: "",
+      createdAt: this.#iso(), updatedAt: this.#iso(), beatAt: null,
+    };
+    this.#put("runs", run);
+    this.#follow(run, "in_progress", "was released to run");
+    return run;
+  }
+
+  draftAnswer(id: string, opts: { server: string; allow: string[]; message: string }): AnswerOrder {
+    const run = this.run(id);
+    if (run.state !== "needs_me") throw new RuleError("this run is not waiting on you");
+    const message = text(opts.message, "your message", 20_000, false);
+    if (run.question && !message) throw new RuleError("it asked you something; write an answer");
+    const allowed = (a: Ask): boolean => opts.allow.includes(a.id);
+    return {
+      baton: 1, kind: "answer", run: id, server: opts.server, round: run.round, commit: run.commit,
+      // Spelled out, since Firestore gives fields back in an order of its own.
+      allow: run.asks.filter(allowed).map(({ id, tool, input }) => ({ id, tool, input })),
+      refuse: run.asks.filter((a) => !allowed(a)).map(({ id, tool, input }) => ({ id, tool, input })), message,
+      issuedAt: this.#iso(), expiresAt: this.#iso(RELEASE_MS),
+    };
+  }
+
+  answerRun(order: AnswerOrder, signed: { order: string; proof: string }): Run {
+    const now = this.draftAnswer(order.run, { ...order, allow: order.allow.map((a) => a.id) });
+    const same = (o: AnswerOrder): string => JSON.stringify([o.server, o.round, o.commit, o.allow, o.refuse]);
+    if (order.expiresAt <= this.#iso() || same(now) !== same(order)) throw new Conflict("the run has moved on; look again");
+    const run = this.#setRun(this.run(order.run), { state: "answered", answer: signed.order, answerProof: signed.proof });
+    this.#follow(run, "in_progress", "was answered, and carries on");
+    return run;
+  }
+
+  /** Needs no passkey: stopping is always safe. */
+  stopRun(id: string, why = "You stopped it"): Run {
+    const run = this.run(id);
+    if (!isActive(run)) return run;
+    this.#follow(run, "open", "was stopped");
+    return this.#setRun(run, { state: "stopped", report: run.report || `${why}.` });
+  }
+
+  /** The next thing for a worker to do. Handing it over marks it as running. */
+  nextRun(machineId: string): Run | null {
+    const run = this.runs().reverse().find((r) => r.machineId === machineId && (r.state === "released" || r.state === "answered"));
+    return run ? this.#setRun(run, { state: "running", beatAt: this.#iso() }) : null;
+  }
+
+  /**
+   * Gives up on runs whose worker died. For when that machine's worker asks for
+   * work: it would not be asking if it were still busy.
+   */
+  loseRuns(machineId: string): Run[] {
+    const since = new Date(this.#now().getTime() - LOST_MS).toISOString();
+    return this.runs()
+      .filter((r) => r.machineId === machineId && r.state === "running" && (r.beatAt ?? "") < since)
+      .map((r) => this.reportRun(r.id, {
+        state: "failed", asks: [], question: null, branch: r.branch, commit: r.commit,
+        report: `The worker was cut off while this was going. Anything it committed is on the branch \`baton/task-${r.taskId}-${r.id.slice(0, 8)}\` on that machine.`,
+      })!);
+  }
+
+  runFor(id: string, machineId: string): Run {
+    const run = this.run(id);
+    if (run.machineId !== machineId) throw new NotFound("there is no such run");
+    return run;
+  }
+
+  beat(id: string): void {
+    this.#put("runs", { ...this.run(id), beatAt: this.#iso() });
+  }
+
+  /** Where a run has got to. Returns null if you had already stopped it. */
+  reportRun(id: string, got: { state: string; report: string; asks: Ask[]; question: string | null; branch: string | null; commit: string | null }): Run | null {
+    const run = this.run(id);
+    if (run.state !== "running") return null;
+    const state = oneOf(got.state, ["done", "needs_me", "failed"] as const, "the state");
+    const report = bodyText(got.report) || "It said nothing.";
+    const next = this.#setRun(run, {
+      state, report, branch: got.branch, commit: got.commit,
+      round: run.round + (state === "needs_me" ? 1 : 0),
+      asks: state === "needs_me" ? got.asks : [], question: state === "needs_me" ? got.question : null,
+    });
+    if (state === "needs_me") {
+      const wants = got.asks.length ? `An unattended run wants your OK for ${got.asks.length} ${got.asks.length === 1 ? "thing" : "things"}.` : "An unattended run has a question.";
+      this.#follow(next, "needs_me", "needs you", wants);
+      return next;
+    }
+    const actor: Actor = { kind: "claude", label: this.machine(run.machineId).name };
+    this.#follow(next, state === "done" ? "review" : "needs_me", state === "done" ? "sent for review" : "could not finish",
+      state === "done" ? null : "The unattended run failed. Its report is in the notes.");
+    if (this.#load().has(run.taskId)) {
+      this.createNote(actor, { taskId: run.taskId, title: state === "done" ? "Run report" : "Run failed",
+        body: `${report}${got.branch ? `\n\nBranch: \`${got.branch}\`` : ""}` });
+    }
+    return next;
+  }
+
+  // --------------------------------------------------------------- settings
+
+  settings(): Settings {
+    return this.#records.settings.get("main") ?? { id: "main", notifyUrl: "", passkeys: null };
+  }
+
+  setNotifyUrl(value: string): void {
+    const url = value.trim();
+    if (url !== "" && !(URL.canParse(url) && new URL(url).protocol === "https:" && /^\/[\w-]{1,64}$/.test(new URL(url).pathname))) {
+      throw new RuleError("that should look like https://ntfy.sh/your-topic");
+    }
+    this.#put("settings", { ...this.settings(), notifyUrl: url });
+  }
+
+  setPasskeys(passkeys: Settings["passkeys"]): void {
+    const plain = (p: Settings["passkeys"]): string =>
+      JSON.stringify([p?.domain, p?.keys.map((k) => [k.id, k.name, Object.entries(k.jwk).sort()])]);
+    if (plain(passkeys) !== plain(this.settings().passkeys)) this.#put("settings", { ...this.settings(), passkeys });
   }
 
   // ------------------------------------------------- search, history, trash

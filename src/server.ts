@@ -2,9 +2,10 @@ import type { Firestore } from "@google-cloud/firestore";
 import express, { type Express, type NextFunction, type Request, type Response } from "express";
 import { rateLimit } from "express-rate-limit";
 import { deleteAll, Store } from "./core/store.ts";
-import { NotFound, RuleError, type Machine } from "./core/types.ts";
+import { NotFound, RuleError, type Ask, type Machine } from "./core/types.ts";
 import { batonPackage } from "./machine/package.ts";
 import { createMcpHandler, linkedProject, type Caller } from "./mcp/server.ts";
+import { notify, runMessage } from "./notify.ts";
 import { createSignIn } from "./signin.ts";
 import { webRouter } from "./web/app.ts";
 
@@ -83,7 +84,8 @@ export function buildApp(
   // ------------------------------------------------- the baton command's API
 
   const api = express.Router();
-  api.use(express.json({ limit: "16kb" }));
+  const [small, large] = [express.json({ limit: "16kb" }), express.json({ limit: "400kb" })];
+  api.use((req, res, next) => (req.path.startsWith("/worker/") ? large : small)(req, res, next));
   api.post(
     "/pair",
     rateLimit({
@@ -111,6 +113,7 @@ export function buildApp(
     const book = await store.view();
     const linked = (p: string): boolean => book.machinesFor(p).some((m) => m.id === id);
     res.json({
+      id,
       machine: name,
       projects: book.projects().map((p) => ({ id: p.id, name: p.name, linked: linked(p.id) })),
     });
@@ -130,6 +133,55 @@ export function buildApp(
     await store.change((book) => book.unlinkMachine(book.project(req.params.project).id, machine.id));
     res.json({ ok: true });
   });
+
+  // ---- for the worker. What it is handed it still checks for your signature.
+
+  /** Public halves only. A worker shows them to you once, then trusts no others. */
+  api.get("/passkeys", async (req, res) => {
+    await machineOf(req);
+    const { passkeys } = (await store.view()).settings();
+    if (!passkeys) throw new RuleError("open Settings on the website once, so it can fetch your passkeys");
+    res.json(passkeys);
+  });
+  api.post("/worker/next", async (req, res) => {
+    const { id } = await machineOf(req);
+    // Looking costs one read; only writing if there is something keeps idling cheap.
+    const look = (await store.view()).draft();
+    const waiting = look.loseRuns(id).length > 0 || look.nextRun(id) !== null;
+    const { lost, run, notifyUrl } = waiting
+      ? await store.change((book) => ({ lost: book.loseRuns(id), run: book.nextRun(id), notifyUrl: book.settings().notifyUrl }))
+      : { lost: [], run: null, notifyUrl: "" };
+    for (const r of lost) await notify(notifyUrl, runMessage(r, publicUrl));
+    res.json({ run: run && { id: run.id, order: run.order, proof: run.proof, answer: run.answer, answerProof: run.answerProof } });
+  });
+  api.post("/worker/runs/:id/beat", async (req, res) => {
+    const { id } = await machineOf(req);
+    const running = (await store.view()).runFor(req.params.id, id).state === "running";
+    if (running) await store.change((book) => book.beat(req.params.id));
+    res.json({ stop: !running });
+  });
+  api.post("/worker/runs/:id/report", async (req, res) => {
+    const { id } = await machineOf(req);
+    const got = (req.body ?? {}) as Record<string, unknown>;
+    const line = (v: unknown, max: number): string | null => (typeof v === "string" && v ? v.slice(0, max) : null);
+    const asks = (Array.isArray(got.asks) ? got.asks : []).slice(0, 50).map((a: Record<string, unknown>): Ask => ({
+      id: String(a.id).slice(0, 80), tool: String(a.tool).slice(0, 200), input: String(a.input).slice(0, 20_000),
+    }));
+    const { run, notifyUrl } = await store.change((book) => {
+      book.runFor(req.params.id, id);
+      return {
+        run: book.reportRun(req.params.id, {
+          state: String(got.state), report: line(got.report, 200_000) ?? "", asks,
+          question: line(got.question, 20_000), branch: line(got.branch, 200), commit: line(got.commit, 64),
+        }),
+        notifyUrl: book.settings().notifyUrl,
+      };
+    });
+    // Before replying, because the server may be paused as soon as it has.
+    if (run) await notify(notifyUrl, runMessage(run, publicUrl));
+    res.json({ ok: run !== null });
+  });
+
   api.use((_req, res) => void res.status(404).json({ error: "no such route" }));
   api.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
     if (err instanceof Unauthorized) return void res.status(401).json({ error: "this machine is not set up" });

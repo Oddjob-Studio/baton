@@ -12,6 +12,14 @@
     { "collectionGroup": "tasks", "fieldPath": "body", "indexes": [] },
     { "collectionGroup": "tasks", "fieldPath": "question", "indexes": [] },
     { "collectionGroup": "notes", "fieldPath": "body", "indexes": [] },
-    { "collectionGroup": "events", "fieldPath": "changes", "indexes": [] }
+    { "collectionGroup": "events", "fieldPath": "changes", "indexes": [] },
+    { "collectionGroup": "runs", "fieldPath": "order", "indexes": [] },
+    { "collectionGroup": "runs", "fieldPath": "proof", "indexes": [] },
+    { "collectionGroup": "runs", "fieldPath": "answer", "indexes": [] },
+    { "collectionGroup": "runs", "fieldPath": "answerProof", "indexes": [] },
+    { "collectionGroup": "runs", "fieldPath": "report", "indexes": [] },
+    { "collectionGroup": "runs", "fieldPath": "question", "indexes": [] },
+    { "collectionGroup": "runs", "fieldPath": "asks", "indexes": [] },
+    { "collectionGroup": "settings", "fieldPath": "passkeys", "indexes": [] }
   ]
 }

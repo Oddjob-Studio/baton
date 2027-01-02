@@ -3,13 +3,18 @@ import {
   PRIORITIES,
   type Account,
   type Actor,
+  type Ask,
   type Event,
   type Machine,
   type Note,
   type Project,
+  type ReleaseOrder,
+  type Run,
+  type RunState,
   type Task,
   type TaskState,
 } from "../core/types.ts";
+import { ALWAYS_ASK, isActive, MODELS } from "../core/notebook.ts";
 import { Html, html, markdown } from "./html.ts";
 
 const STATE_LABEL: Record<TaskState, string> = {
@@ -27,7 +32,7 @@ const KIND_HINT = {
 } as const;
 const FIELD_LABEL: Record<string, string> = {
   dueOn: "due date", machineId: "machine", dependsOn: "depends on", body: "text", vcs: "version control",
-  accountId: "account", kind: "type",
+  accountId: "account", kind: "type", askFirst: "commands to ask about",
 };
 
 /** Today in the server's time zone, which TZ sets. */
@@ -45,7 +50,7 @@ const time = (iso: string): Html => html`<time datetime="${iso}" title="${iso}">
 const who = (a: Actor): string => (a.kind === "you" ? "you" : `Claude on ${a.label}`);
 const plural = (n: number, word: string): string => `${n} ${word}${n === 1 ? "" : "s"}`;
 
-export function layout(title: string, body: Html, opts: { nav?: boolean; search?: string } = {}): Html {
+export function layout(title: string, body: Html, opts: { nav?: boolean; search?: string; script?: string } = {}): Html {
   return html`<!doctype html>
 <html lang="en">
 <head>
@@ -65,6 +70,7 @@ ${opts.nav === false ? null : html`<header class="top"><div>
 </div></header>`}
 <main>${body}</main>
 <script src="/static/app.js" type="module"></script>
+${opts.script ? html`<script src="/static/${opts.script}.js" type="module"></script>` : null}
 </body>
 </html>`;
 }
@@ -218,6 +224,9 @@ ${opts.error ? html`<p class="error">${opts.error}</p>` : null}
     v("accountId", p?.accountId ?? ""))}</select></label>
   <label>About <span class="muted">Claude reads this before working on the project. Markdown works.</span>
     <textarea name="description" rows="6">${v("description", p?.description ?? "")}</textarea></label>
+  ${p ? html`<label>Ask me first <span class="muted">Commands an unattended run must stop and ask about, one to a line, such as
+    <code>./deploy.sh</code>. Always included: ${ALWAYS_ASK.join(", ")}.</span>
+    <textarea name="askFirst" rows="3" spellcheck="false">${v("askFirst", p.askFirst ?? "")}</textarea></label>` : null}
   <div class="actions"><button>${p ? "Save" : "Create project"}</button>
     <a href="${p ? `/p/${p.id}` : "/"}">Cancel</a></div>
 </form>`);
@@ -331,11 +340,14 @@ export function taskPage(data: {
   subtasks: Task[];
   dependsOn: Task[];
   dependents: Task[];
+  runs: Run[];
+  canRun: boolean;
   notes: Note[];
   history: HistoryItem[];
   names: Names;
 }): Html {
   const { task: t, project: p, names } = data;
+  const active = data.runs.find(isActive);
   return layout(t.title, html`
 <p class="crumbs"><a href="/p/${p.id}">${p.name}</a>${data.parent ? html` / <a href="/t/${data.parent.id}">${data.parent.title}</a>` : null}</p>
 <div class="bar"><h1>${t.title}</h1><a class="button" href="/t/${t.id}/edit">Edit</a></div>
@@ -344,7 +356,9 @@ export function taskPage(data: {
   ${t.claimedBy ? html`<span>being worked on by ${t.claimedBy}</span>` : null}
   <span>added by ${who(t.createdBy)} ${time(t.createdAt)}</span></p>
 
-${t.state === "needs_me" ? html`<section class="callout"><h2>Needs you</h2>
+${active ? html`<section class="callout"><p><b>${RUN_LABEL[active.state]}</b> ${active.state === "needs_me" ? t.question : null}</p>
+  <div class="actions"><a class="button" href="/r/${active.id}">${active.state === "needs_me" ? "Answer it" : "See the run"}</a></div></section>` : null}
+${t.state === "needs_me" && !active ? html`<section class="callout"><h2>Needs you</h2>
   ${t.question ? markdown(t.question) : null}
   <form method="post" action="/t/${t.id}/answer" class="stack">
     <label>Your answer <textarea name="body" rows="3" required></textarea></label>
@@ -353,8 +367,12 @@ ${t.state === "needs_me" ? html`<section class="callout"><h2>Needs you</h2>
 
 ${t.body ? markdown(t.body) : html`<p class="muted">No details.</p>`}
 
-<form method="post" action="/t/${t.id}/state" class="actions">${STATE_BUTTONS[t.state].map(([to, label], i) =>
-    html`<button name="to" value="${to}" class="${i ? "quiet" : ""}">${label}</button>`)}</form>
+${active ? null : html`<form method="post" action="/t/${t.id}/state" class="actions">${STATE_BUTTONS[t.state].map(([to, label], i) =>
+    html`<button name="to" value="${to}" class="${i ? "quiet" : ""}">${label}</button>`)}
+  ${data.canRun && t.state === "open" && t.blockedBy.length + t.openSubtasks.length === 0
+    ? html`<a class="button" href="/t/${t.id}/release">Run unattended</a>` : null}</form>`}
+${data.runs.some((r) => r !== active) ? html`<details><summary>Earlier runs</summary><ul>${data.runs.filter((r) => r !== active).map((r) =>
+    html`<li><a href="/r/${r.id}">${RUN_LABEL[r.state]}</a> ${time(r.updatedAt)}</li>`)}</ul></details>` : null}
 
 ${data.dependsOn.length ? html`<section><h2>Waits on</h2>${list(data.dependsOn, names)}</section>` : null}
 ${data.dependents.length ? html`<section><h2>Holding up</h2>${list(data.dependents, names)}</section>` : null}
@@ -375,6 +393,79 @@ ${data.dependents.length ? html`<section><h2>Holding up</h2>${list(data.dependen
 
 <section><h2>History</h2>${history(data.history, names, "item")}</section>
 <section class="foot"><form method="post" action="/t/${t.id}/delete"><button class="quiet danger">Delete task</button></form></section>`);
+}
+
+// ---------------------------------------------------------- unattended runs
+
+const RUN_LABEL: Record<RunState, string> = {
+  released: "Waiting for its machine", running: "Running", needs_me: "Needs you", answered: "Answered, about to carry on",
+  done: "Finished", failed: "Could not finish", stopped: "Stopped",
+};
+
+/** Everything the signature covers, so that nothing is agreed to unseen. */
+const ordered = (o: ReleaseOrder): Html => html`
+  <h3>${o.task.title}</h3>
+  ${o.task.body ? markdown(o.task.body) : html`<p class="muted">The task has no details.</p>`}
+  ${o.task.notes.length ? html`<h3>Notes on the task</h3>${o.task.notes.map((n) => html`<div class="note">${markdown(n)}</div>`)}` : null}
+  ${o.project.about ? html`<h3>About ${o.project.name}</h3>${markdown(o.project.about)}` : null}`;
+
+export function releasePage(data: { order: ReleaseOrder; machines: Machine[] }): Html {
+  const { order: o } = data;
+  return layout(`Run #${o.task.id}`, html`
+<p class="crumbs"><a href="/p/${o.project.id}">${o.project.name}</a> / <a href="/t/${o.task.id}">#${o.task.id}</a></p>
+<h1>Run this unattended</h1>
+<p>Claude will work on it alone, on a branch of its own, and tell you when it finishes or needs you.</p>
+<form class="stack" data-sign="/t/${o.task.id}/release">
+  <div class="grid">
+    <label>Machine <select name="machineId">${options(data.machines.map((m): [string, string] => [m.id, m.name]), o.machine)}</select></label>
+    <label>Model <select name="model">${options(MODELS.map((m): [string, string] => [m, capital(m)]), "default")}</select></label>
+  </div>
+  <label>Anything to add <textarea name="instruction" rows="3"></textarea></label>
+  <p>It will stop and ask before ${o.askFirst.map((c, i) => html`${i ? ", " : ""}<code>${c}</code>`)}.
+    <a href="/p/${o.project.id}/edit">Change</a></p>
+  <p class="muted">Those are matched by how a command is written, so they are not a wall. Keep logins for anything important off the machine.</p>
+  <p class="error" data-problem hidden></p>
+  <div class="actions"><button>Release with passkey</button><a href="/t/${o.task.id}">Cancel</a></div>
+</form>
+<section><h2>What Claude will be given</h2>${ordered(o)}</section>`, { script: "sign" });
+}
+
+/** The command itself when it is one, and otherwise everything about the call. */
+function wanted(a: Ask): string {
+  const input = JSON.parse(a.input) as Record<string, unknown>;
+  return typeof input.command === "string" ? input.command : `${a.tool} ${JSON.stringify(input, null, 2)}`;
+}
+
+export function runPage(data: { run: Run; order: ReleaseOrder; machine: Machine }): Html {
+  const { run: r, order: o, machine } = data;
+  const quiet = machine.lastSeenAt === null || Date.parse(machine.lastSeenAt) < Date.now() - 3 * 60_000;
+  return layout(`Run of #${o.task.id}`, html`
+<p class="crumbs"><a href="/p/${o.project.id}">${o.project.name}</a> / <a href="/t/${o.task.id}">#${o.task.id}</a></p>
+<h1>${o.task.title}</h1>
+<p class="facts"><span class="badge ${r.state === "needs_me" || r.state === "failed" ? "needs_me" : "in_progress"}">${RUN_LABEL[r.state]}</span>
+  <span>on ${machine.name}</span><span>released ${time(r.createdAt)}</span>
+  ${r.state === "running" && r.beatAt ? html`<span>heard from ${time(r.beatAt)}</span>` : null}
+  ${r.branch ? html`<span>branch <code>${r.branch}</code></span>` : null}
+  ${r.commit ? html`<span>at <code>${r.commit.slice(0, 9)}</code></span>` : null}</p>
+${isActive(r) && r.state !== "needs_me" && quiet ? html`<p class="late">${machine.name} is not checking in. Is <code>baton work</code> running there?</p>` : null}
+
+${r.state === "needs_me" ? html`<section class="callout"><h2>Needs you</h2>
+  ${r.question ? markdown(r.question) : null}
+  <form class="stack" data-sign="/r/${r.id}/answer">
+    ${r.asks.map((a) => html`<label class="choice"><input type="checkbox" name="allow" value="${a.id}">
+      <span>Allow this once<pre>${wanted(a)}</pre></span></label>`)}
+    ${r.asks.length ? html`<p class="muted">Anything you leave unticked is refused. This applies to commit <code>${(r.commit ?? "").slice(0, 9)}</code> on
+      <code>${r.branch}</code>; if that has changed, nothing is allowed.</p>` : null}
+    <label>${r.question ? "Your answer" : "Anything to add"} <textarea name="message" rows="3"${r.question ? new Html(" required") : null}></textarea></label>
+    <p class="error" data-problem hidden></p>
+    <div class="actions"><button>Answer with passkey</button></div>
+  </form></section>` : null}
+
+${r.report ? html`<section><h2>Report</h2>${markdown(r.report)}</section>` : null}
+${isActive(r) ? html`<form method="post" action="/r/${r.id}/stop" class="actions"><button class="quiet danger">Stop this run</button></form>` : null}
+<section><details><summary>What you released</summary>
+  <p class="facts"><span>model: ${o.model}</span><span>asks before: ${o.askFirst.join(", ")}</span></p>
+  ${o.instruction ? markdown(o.instruction) : null}${ordered(o)}</details></section>`, { script: "sign" });
 }
 
 export function taskForm(t: Task, machines: Machine[], values?: Record<string, string>, error?: string): Html {
@@ -459,6 +550,7 @@ export function settingsPage(data: {
   archived: Project[];
   pairing?: { name: string; code: string };
   base: string;
+  notifyUrl: string;
 }): Html {
   const remove = (action: string, id: string, label = "Remove"): Html =>
     html`<form method="post" action="${action}"><input type="hidden" name="id" value="${id}"><button class="quiet danger">${label}</button></form>`;
@@ -481,6 +573,13 @@ export function settingsPage(data: {
   <form method="post" action="/settings/machines" class="inline">
     <input name="name" placeholder="Name, such as MacBook Pro" aria-label="Machine name" required maxlength="60"><button>Add machine</button></form>
   <p class="muted">Adding a name already in the list replaces that machine's access.</p>
+</section>
+
+<section><h2>Notifications</h2>
+  <p class="muted">For unattended runs: one when a run finishes or needs you. Install the <a href="https://ntfy.sh">ntfy</a> app, subscribe to a
+    topic with a long, random name, and put its address here. Anyone who knows the name can read it, so messages give only a task number.</p>
+  <form method="post" action="/settings/notify" class="inline">
+    <input name="notifyUrl" type="url" value="${data.notifyUrl}" placeholder="https://ntfy.sh/your-topic" aria-label="Notification address"><button>Save and test</button></form>
 </section>
 
 <section><h2>Claude accounts</h2>

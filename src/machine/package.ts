@@ -45,6 +45,8 @@ export function batonPackage(): Buffer {
       engines: { node: ">=20" },
     }, null, 2)),
     entry("package/baton.js", read("cli.js")),
+    entry("package/worker.js", read("worker.js")),
+    entry("package/signed.js", read("signed.js")),
     Buffer.alloc(1024),
   ]));
   return built;

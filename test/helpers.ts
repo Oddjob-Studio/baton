@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { createHash, createSign, generateKeyPairSync, randomBytes } from "node:crypto";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -7,6 +7,27 @@ import type { Notebook } from "../src/core/notebook.ts";
 import { openDb } from "../src/db.ts";
 import { buildApp } from "../src/server.ts";
 
+const sha = (b: string | Buffer): Buffer => createHash("sha256").update(b).digest();
+
+/** A passkey in software. It signs the way a phone would. */
+export class FakePasskey {
+  #keys = generateKeyPairSync("ec", { namedCurve: "P-256" });
+  id = randomBytes(16).toString("base64url");
+  name = "Phone";
+  get shared() {
+    return { id: this.id, name: this.name, jwk: this.#keys.publicKey.export({ format: "jwk" }) as Record<string, string> };
+  }
+  sign(text: string, origin: string, opts: { domain?: string; flags?: number; type?: string } = {}) {
+    const auth = Buffer.concat([sha(opts.domain ?? "localhost"), Buffer.from([opts.flags ?? 0x05]), Buffer.alloc(4)]);
+    const client = Buffer.from(JSON.stringify({ type: opts.type ?? "webauthn.get", challenge: sha(text).toString("base64url"), origin, crossOrigin: false }));
+    const signature = createSign("sha256").update(Buffer.concat([auth, sha(client)])).sign(this.#keys.privateKey);
+    return {
+      id: this.id, clientDataJSON: client.toString("base64url"),
+      authenticatorData: auth.toString("base64url"), signature: signature.toString("base64url"),
+    };
+  }
+}
+
 /** An empty database of its own. Never the real one: only the emulator will do. */
 export function testDb() {
   if (!process.env.FIRESTORE_EMULATOR_HOST) throw new Error("run the tests with npm test, which starts the emulator");
@@ -14,6 +35,7 @@ export function testDb() {
 }
 
 export async function start() {
+  const passkey = new FakePasskey();
   const tokens = new Map<string, { resource: string; client: string }>();
   const authServer = createServer(async (req, res) => {
     let body = "";
@@ -23,6 +45,10 @@ export async function start() {
     if (req.url === "/signout") tokens.delete(token ?? "");
     const active = held !== undefined && held.resource === resource;
     res.setHeader("content-type", "application/json");
+    if (req.url === "/keys") {
+      res.statusCode = active && resource === url ? 200 : 403;
+      return void res.end(JSON.stringify({ domain: "localhost", keys: [passkey.shared] }));
+    }
     res.end(JSON.stringify(active ? { active, clientId: "id", client: held.client } : { active }));
   });
   await new Promise<void>((r) => authServer.listen(0, "127.0.0.1", r));
@@ -91,5 +117,5 @@ export async function start() {
     server.close();
     await db.terminate();
   };
-  return { ...built, db, url, authUrl, browser, signedIn, claudeApp, claude, machine, change, view: () => built.store.view(), stop };
+  return { ...built, db, passkey, url, authUrl, browser, signedIn, claudeApp, claude, machine, change, view: () => built.store.view(), stop };
 }

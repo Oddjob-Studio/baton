@@ -80,12 +80,20 @@ are made; see that app's DEPLOY.md if you have none yet.
 
 See "Connecting Claude" and "Setting up a machine" in the [README](README.md).
 
+## 8. Unattended runs
+
+Optional. The sign-in app has to be a version that shares your passkeys' public
+halves, so when updating both, **deploy it before Baton**. Repeat the
+`--only firestore` command in step 2 as well, for the new index settings. Then
+see "Running a task while you are away" in the [README](README.md).
+
 ## What it costs
 
 Most pages read a handful of documents. Starting up after a quiet spell reads
 the whole notebook once, so a notebook of 1,000 tasks and notes costs about
 1,000 reads each time. Firestore gives 50,000 reads a day free, so expect
-nothing or close to it.
+nothing or close to it. A machine left running `baton work` adds about 9,000
+reads and 1,500 writes a day, also within what is free.
 
 ## Changing the address later
 
