@@ -21,7 +21,7 @@ project that isn't blocked and knock it out". Claude claims the task, tells you
 which one it took, does it under that session's normal permissions, and leaves a
 report on it.
 
-**On the website**: read, search, edit, answer questions, approve finished work.
+**On the website**: read, search, edit, answer questions, check finished work.
 
 ### Tasks
 

@@ -329,7 +329,7 @@ const STATE_BUTTONS: Record<TaskState, [TaskState, string][]> = {
   open: [["done", "Mark done"], ["in_progress", "I'm on it"]],
   in_progress: [["done", "Mark done"], ["open", "Stop"]],
   needs_me: [["done", "Mark done"], ["open", "Back to open"]],
-  review: [["done", "Approve"], ["open", "Reopen"]],
+  review: [["done", "Mark done"], ["open", "Reopen"]],
   done: [["open", "Reopen"]],
 };
 
